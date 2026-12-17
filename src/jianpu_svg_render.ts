@@ -38,6 +38,10 @@ import  {
 import { printedBarNumber } from './bar_numbers';
 
 import {
+  PartBlock, commonShortestOf, durationSpace, lineForce, lineGrowth, measureColumns, springGrowth
+} from './system_spacing';
+
+import {
   JianpuInfo, TimeSignatureInfo, NoteInfo,
    DEFAULT_TIME_SIGNATURE
 } from './jianpu_info';
@@ -112,6 +116,13 @@ export interface JianpuSVGRenderConfig {
    * reflowing what is already there.
    */
   lineWidth?: number;
+  /**
+   * Fork: with lineWidth, draw the measures but leave them off the lines:
+   * alignSystem() then lays out this renderer together with the other parts
+   * of the same score, so that they share their line breaks and every
+   * measure's columns. Nothing is sized until it has.
+   */
+  layoutLater?: boolean;
 }
 
 /**
@@ -131,9 +142,12 @@ interface MeasureFrame {
   width: number;
   /**
    * Each block, where it starts, and its spring (see spacing()): the room it
-   * would like, the least it can have, and how readily it stretches.
+   * would like, the least it can have, and how readily it stretches. Also
+   * what alignSystem() needs to space it among other parts: its start and
+   * length in quarters, and the width of its head (see headWidth()).
    */
-  blocks: Array<{ g: SVGGElement; x: number; ideal: number; min: number; k: number }>;
+  blocks: Array<{ g: SVGGElement; x: number; ideal: number; min: number; k: number;
+                  t: number; length: number; head: number }>;
   /** How far justifying its line has moved this measure's start. */
   shiftStart: number;
   /** `at`: where the springs that move it end, when not at `x` (the final barline's thin line). */
@@ -251,6 +265,8 @@ export class JianpuSVGRender {
   private nextOverhang = 0;                      // how far the next note's accidental reaches left of it
   private pendingTies: PendingTie[] = [];
   private pendingHairpins: PendingHairpin[] = [];
+  // Fork: the measures drawn in this pass, waiting to go onto lines, and how wide each is
+  private unplaced: Array<{ m: MeasureFrame; width: number }> = [];
 
   // State
   private signaturesBlinking: boolean;
@@ -352,6 +368,7 @@ export class JianpuSVGRender {
       showTempoMarking: config.showTempoMarking ?? false,
       onNoteClick: config.onNoteClick, // 可选回调，无默认值
       lineWidth: config.lineWidth ?? 0,
+      layoutLater: config.layoutLater ?? false,
     };
 
      // --- Initial Model Creation ---
@@ -406,6 +423,7 @@ export class JianpuSVGRender {
     this.measure = null;
     this.pendingTies = [];
     this.pendingHairpins = [];
+    this.unplaced = [];
     this.div.style.position = 'relative'; // Needed for overlay positioning
     this.div.style.overflow = 'hidden'; // Hide internal scrollbars if parentElement scrolls
 
@@ -571,37 +589,14 @@ export class JianpuSVGRender {
     return this.measure ? this.measure.g : this.musicG;
   }
 
-  /**
-   * Fork: LilyPond's common shortest duration (`calc-common-shortest-duration`
-   * in lily/spacing-spanner.cc): the shortest note starting in each measure,
-   * taken over the measures, the most frequent one -- the shorter on a tie --
-   * and never longer than `base-shortest-duration`, 3/16 of a whole note.
-   * In quarter notes.
-   */
+  /** Fork: this part's common shortest duration (see commonShortestOf), in quarter notes. */
   private commonShortest(): number {
-    const counts = new Map<number, number>();
-    let shortest = Infinity;
-    const flush = () => {
-      if (shortest !== Infinity) {
-        const d = Math.round(shortest * 1e6) / 1e6;
-        counts.set(d, (counts.get(d) ?? 0) + 1);
-      }
-      shortest = Infinity;
-    };
+    const measures: number[][] = [];
     this.jianpuModel.jianpuBlockMap.forEach((block) => {
-      if (block.isMeasureBeginning() && block.start > 1e-6) flush();
-      if (block.length > 1e-9) shortest = Math.min(shortest, block.length);
+      if (!measures.length || (block.isMeasureBeginning() && block.start > 1e-6)) measures.push([]);
+      measures[measures.length - 1].push(block.length);
     });
-    flush();
-    let best = Infinity;
-    let bestCount = 0;
-    counts.forEach((count, d) => {
-      if (count > bestCount || (count === bestCount && d < best)) {
-        best = d;
-        bestCount = count;
-      }
-    });
-    return Math.min(0.75, best);
+    return commonShortestOf(measures);
   }
 
   /**
@@ -616,8 +611,7 @@ export class JianpuSVGRender {
    * spring max(0.1, space - 1.2).
    */
   private spacing(block: JianpuBlock): { ideal: number; k: number } {
-    const ratio = block.length / this.shortestQ;
-    const space = (ratio < 1 ? 2.0 + ratio - 1 : 2.0 + Math.log2(ratio)) * 1.2;
+    const space = durationSpace(block.length, this.shortestQ);
     return {
       ideal: (space - 1.2 + this.headWidth(block)) * this.staffSpace,
       k: Math.max(0.1, space - 1.2) * this.staffSpace,
@@ -757,21 +751,34 @@ export class JianpuSVGRender {
   }
 
   /**
-   * Fork: puts the measure just drawn (`width` wide, its closing barline and
-   * the space after it included) at the end of the current line, or -- if it
-   * would run past config.lineWidth -- justifies that line and starts a new
-   * one with it. A measure is never split.
+   * Fork: puts the measures drawn in this pass onto lines, in order, and
+   * justifies each line once it is full -- the last one too, as the end of
+   * the score.
    */
-  private placeMeasure(width: number): void {
-    const m = this.measure!;
+  private placeDrawnMeasures(): void {
+    const drawn = this.unplaced;
+    this.unplaced = [];
+    if (!drawn.length) return;
+    for (const { m, width } of drawn) this.placeMeasure(m, width);
+    this.justifyLine(this.lines.length - 1, true);
+  }
+
+  /**
+   * Fork: puts measure `m` (`width` wide, its closing barline and the space
+   * after it included) at the end of the current line, or -- if it would run
+   * past config.lineWidth -- justifies that line and starts a new one with
+   * it. A measure is never split.
+   */
+  private placeMeasure(m: MeasureFrame, width: number): void {
     let line = this.lines[this.lines.length - 1];
     // It fits if its closing barline does; the space after that only matters mid-line.
     const end = m.closingBarX !== undefined ? m.closingBarX + LINE_STROKE_WIDTH / 2 : width;
     if (line.measures.length > 0 && line.x + end > this.config.lineWidth) {
-      this.justifyLine(this.lines.length - 1);
+      this.justifyLine(this.lines.length - 1, false);
       line = this.newLine();
-      line.g.appendChild(m.g);
     }
+    // Drawn into the line that was last when it began; it belongs to the one it goes on.
+    if (m.g.parentNode !== line.g) line.g.appendChild(m.g);
     m.line = this.lines.length - 1;
     m.offset = line.x;
     m.width = width;
@@ -791,51 +798,43 @@ export class JianpuSVGRender {
    * lily/staff-spacing.cc). A note held at its minimum by the next note's
    * accidental only starts to grow once the force has caught up with it.
    * Glyphs keep their size; each block, and each barline, moves by what the
-   * springs before where it starts have grown. Then draws what spans between
-   * blocks with the new positions: beams, and the ties and hairpins that end
-   * on this line.
+   * springs before where it starts have grown (see applyLine()). A line
+   * already too long -- one measure wider than the line -- is left as it is.
+   * As LilyPond does (lily/constrained-breaking.cc, space_line), a score that
+   * fits on a single line is not stretched to the line's width: it keeps its
+   * natural spacing. `final`: this is the score's last line.
    */
-  private justifyLine(k: number): void {
+  private justifyLine(k: number, final: boolean): void {
     const line = this.lines[k];
     const last = line.measures[line.measures.length - 1];
     const natural = last.offset + (last.closingBarX ?? last.width);
     const target = this.config.lineWidth - LINE_STROKE_WIDTH;
     const barSpring = this.staffSpace * 0.45;
     const bars = line.measures.length - 1;
-    const grown = (b: { ideal: number; min: number; k: number }, f: number) =>
-      Math.max(b.min, b.ideal + f * b.k) - Math.max(b.min, b.ideal);
-    const stretchBy = (f: number) => line.measures.reduce(
-      (sum, m) => m.blocks.reduce((s2, b) => s2 + grown(b, f), sum), f * barSpring * bars);
-    // The force that takes the line to the target, found by halving: what the
-    // springs grow by rises with it, though not linearly once a spring that
-    // was held at its minimum starts to grow. A line already too long -- one
-    // measure wider than the line -- is left as it is.
-    // As LilyPond does (lily/constrained-breaking.cc, space_line): a score that
-    // fits on a single line is not stretched to the line's width -- it keeps its
-    // natural spacing. (A line that is the whole score is the last one too.)
-    const onlyLine = k === 0 && this.measure === null && this.lines.length === 1;
-    let force = 0;
-    const need = target - natural;
-    if (need > 0 && !onlyLine && stretchBy(1e6) > need) {
-      let lo = 0;
-      let hi = 1;
-      while (stretchBy(hi) < need) hi *= 2;
-      for (let i = 0; i < 50; i++) {
-        const mid = (lo + hi) / 2;
-        if (stretchBy(mid) < need) lo = mid; else hi = mid;
-      }
-      force = (lo + hi) / 2;
-    }
+    const springs = line.measures.map((m) => m.blocks);
+    const onlyLine = final && k === 0 && this.lines.length === 1;
+    const force = onlyLine ? 0 : lineForce(springs, target - natural, barSpring, bars);
     let before = 0;
     line.measures.forEach((m, i) => {
       m.shiftStart = before;
-      before += m.blocks.reduce((sum, b) => sum + grown(b, force), 0);
+      before += m.blocks.reduce((sum, b) => sum + springGrowth(b, force), 0);
       if (i < bars) before += force * barSpring;
     });
-    const shift = (m: MeasureFrame, x: number) =>
-      m.blocks.reduce((sum, b) => (b.x < x - 1e-6 ? sum + grown(b, force) : sum), m.shiftStart);
-    line.shift = shift;
-    line.end = natural + stretchBy(force);
+    line.shift = (m: MeasureFrame, x: number) =>
+      m.blocks.reduce((sum, b) => (b.x < x - 1e-6 ? sum + springGrowth(b, force) : sum), m.shiftStart);
+    line.end = natural + lineGrowth(springs, force, barSpring, bars);
+    this.applyLine(k);
+  }
+
+  /**
+   * Fork: moves what line `k` holds to where its line.shift puts it -- each
+   * block and barline by where it starts -- and then draws what spans between
+   * blocks with the new positions: beams, and the ties and hairpins that end
+   * on this line, and the line's bar number.
+   */
+  private applyLine(k: number): void {
+    const line = this.lines[k];
+    const shift = line.shift!;
     for (const m of line.measures) {
       const at = (x: number) => shift(m, x);
       for (const b of m.blocks) b.g.setAttribute('transform', `translate(${at(b.x)}, 0)`);
@@ -847,6 +846,160 @@ export class JianpuSVGRender {
       }
     }
     this.drawBarNumber(k, this.settle(k));
+  }
+
+  /**
+   * Fork: lays out the parts of one score together, as LilyPond spaces a
+   * system: every measure on shared columns (see measureColumns()), so that
+   * notes that start together line up and every part's barlines fall in the
+   * same place; the same line breaks for all; and each line justified once,
+   * for all of them. Each part keeps its own SVG -- they are stacked one
+   * above the other by whoever holds them. Takes the renderers made with
+   * lineWidth and layoutLater, after they have drawn; ignores any other.
+   */
+  public static alignSystem(parts: JianpuSVGRender[]): void {
+    const live = parts.filter((r) => !r.destroyed && r.wraps() && r.config.layoutLater);
+    if (!live.length) return;
+    // A measure is matched across the parts by its number. That is only sound when a
+    // number names the same span of time in every part: each part numbers a measure
+    // once, and every part that has measure n starts it at the same time. Otherwise
+    // (a pickup in one part only, different time signatures, an OMR measure of the
+    // wrong length) -- or when nothing was drawn -- each part is laid out on its own,
+    // as before parts were aligned.
+    const drawn = live.map((r) => {
+      const frames = new Map<number, { m: MeasureFrame; width: number }>();
+      for (const f of r.unplaced) {
+        if (frames.has(f.m.number)) return null;
+        frames.set(f.m.number, f);
+      }
+      return frames;
+    });
+    const starts = new Map<number, number>();
+    const matched = drawn.every((frames) => frames !== null && Array.from(frames.values()).every(({ m }) => {
+      const t = m.blocks.length ? m.blocks[0].t : NaN;
+      const seen = starts.get(m.number);
+      if (seen === undefined) starts.set(m.number, t);
+      return Math.abs((seen ?? t) - t) < 1e-6;
+    }));
+    if (!matched || !starts.size) {
+      for (const r of live) {
+        r.placeDrawnMeasures();
+        r.finishPass(0, 0);   // while wrapping it takes the width from the lines
+      }
+      return;
+    }
+    const staffSpace = live[0].staffSpace;
+    const lineWidth = Math.min(...live.map((r) => r.config.lineWidth));
+    const lineStartX = Math.max(...live.map((r) => r.lineStartX));
+    for (const r of live) {
+      r.unplaced = [];
+      r.lineStartX = lineStartX;
+    }
+    const framesOf = drawn.map((frames) => frames!);   // none is null once matched
+    const numbers = Array.from(starts.keys()).sort((a, b) => a - b);
+    const shortest = commonShortestOf(numbers.map((n) => {
+      const lengths: number[] = [];
+      for (const frames of framesOf) {
+        const f = frames.get(n);
+        if (f) for (const b of f.m.blocks) lengths.push(b.length);
+      }
+      return lengths;
+    }));
+
+    // Each measure, as all the parts share it: its columns, where each column
+    // starts with nothing stretched, where its closing barline is, and how wide
+    // it is with the room after that barline (the widest any part needs).
+    const measures = numbers.map((n) => {
+      const frames = framesOf.map((d) => d.get(n));
+      const blocks: PartBlock[][] = frames.map((f) => {
+        if (!f || !f.m.blocks.length) return [];
+        const start = f.m.blocks[0].t;
+        return f.m.blocks.map((b) => ({ t: b.t - start, length: b.length, head: b.head, min: b.min }));
+      });
+      const length = Math.max(...blocks.map((bs) => bs.reduce((end, b) => Math.max(end, b.t + b.length), 0)));
+      const columns = measureColumns(blocks, length, shortest, staffSpace);
+      const xs = [0];
+      for (const s of columns.springs) xs.push(xs[xs.length - 1] + Math.max(s.ideal, s.min));
+      const closeX = xs[xs.length - 1] + LINE_STROKE_WIDTH / 2;
+      const after = Math.max(...frames.map((f) => (f ? f.width - (f.m.closingBarX ?? f.width) : 0)));
+      return { frames, columns, xs, closeX, width: closeX + after, offset: 0 };
+    });
+
+    // Line breaks, as placeMeasure() makes them for one part.
+    const lines: Array<typeof measures> = [[]];
+    let x = lineStartX;
+    for (const m of measures) {
+      if (lines[lines.length - 1].length > 0 && x + m.closeX + LINE_STROKE_WIDTH / 2 > lineWidth) {
+        lines.push([]);
+        x = lineStartX;
+      }
+      m.offset = x;
+      lines[lines.length - 1].push(m);
+      x += m.width;
+    }
+
+    lines.forEach((line, k) => {
+      // Justified as justifyLine() justifies one part's line, on the shared springs.
+      const last = line[line.length - 1];
+      const natural = last.offset + last.closeX;
+      const barSpring = staffSpace * 0.45;
+      const bars = line.length - 1;
+      const springs = line.map((m) => m.columns.springs);
+      const onlyLine = lines.length === 1;
+      const force = onlyLine ? 0 : lineForce(springs, lineWidth - LINE_STROKE_WIDTH - natural, barSpring, bars);
+      const end = natural + lineGrowth(springs, force, barSpring, bars);
+      let before = 0;
+      // How far each column, and the closing barline, of each measure has moved.
+      const moved = line.map((m, i) => {
+        const shifts = [before];
+        for (const s of m.columns.springs) shifts.push(shifts[shifts.length - 1] + springGrowth(s, force));
+        before = shifts[shifts.length - 1] + (i < bars ? force * barSpring : 0);
+        return shifts;
+      });
+
+      live.forEach((r, p) => {
+        const lineInfo = k === 0 && r.lines.length ? r.lines[0] : r.newLine();
+        // Where each of this part's points now is, relative to where it was drawn:
+        // a block by the column it starts at, the closing barline by the measure's.
+        const disps = new Map<MeasureFrame, (at: number) => number>();
+        line.forEach((m, i) => {
+          const f = m.frames[p];
+          if (!f) return;
+          const frame = f.m;
+          if (frame.g.parentNode !== lineInfo.g) lineInfo.g.appendChild(frame.g);
+          frame.line = k;
+          frame.offset = m.offset;
+          frame.width = m.width;
+          frame.g.setAttribute('transform', `translate(${frame.offset}, 0)`);
+          lineInfo.measures.push(frame);
+          const start = frame.blocks.length ? frame.blocks[0].t : 0;
+          const column = (t: number) => {
+            const c = m.columns.times.findIndex((ct) => Math.abs(ct - (t - start)) < 1e-6);
+            return c < 0 ? 0 : c;
+          };
+          const byBlock = frame.blocks.map((b) => {
+            const c = column(b.t);
+            return { x: b.x, disp: m.xs[c] + moved[i][c] - b.x };
+          });
+          const closing = frame.closingBarX;
+          const closingDisp = closing === undefined ? 0 : m.closeX + moved[i][moved[i].length - 1] - closing;
+          disps.set(frame, (at: number) => {
+            if (closing !== undefined && at > closing - 1e-6) return closingDisp;
+            let disp = 0;
+            for (const b of byBlock) {
+              if (b.x < at + 1e-6) disp = b.disp;
+            }
+            return disp;
+          });
+        });
+        lineInfo.x = last.offset + last.width;
+        lineInfo.end = end;
+        lineInfo.shift = (m: MeasureFrame, at: number) => disps.get(m)!(at);
+        r.applyLine(k);
+      });
+    });
+    // While wrapping, finishPass() takes the width from the lines and ignores the height before.
+    for (const r of live) r.finishPass(0, 0);
   }
 
   /**
@@ -1141,8 +1294,7 @@ export class JianpuSVGRender {
 
         let currentX = this.width; // Start drawing from the end of previous content
         let contentWidth = this.width;
-        let maxHeight = this.height > 0 ? this.height - this.yBaseline : this.config.noteHeight * 3; // Max extent below baseline
-        let minHeight = 0; // Max extent above baseline (negative y)
+        const maxHeight = this.height > 0 ? this.height - this.yBaseline : this.config.noteHeight * 3; // Max extent below baseline
 
         const linkedNoteMap: LinkedNoteMap = new Map(); // For ties across blocks
         const wrap = this.wraps();
@@ -1172,7 +1324,8 @@ export class JianpuSVGRender {
                          const barX = contentWidth + LINE_STROKE_WIDTH / 2;
                          this.recordBar(this.drawBarLine(this.measure.g, barX), barX, true);
                          const clear = Math.max(0, this.overhang(block) - this.staffSpace * 0.15);
-                         this.placeMeasure(contentWidth + LINE_STROKE_WIDTH + this.staffSpace * 0.9 + clear);
+                         this.unplaced.push({ m: this.measure,
+                                              width: contentWidth + LINE_STROKE_WIDTH + this.staffSpace * 0.9 + clear });
                      }
                      this.startMeasure(block);
                      contentWidth = 0;
@@ -1204,11 +1357,30 @@ export class JianpuSVGRender {
             }
         });
 
-        if (this.measure) {   // fork: the last measure, and its line, while wrapping
-            this.placeMeasure(contentWidth);
+        if (this.measure) {   // fork: the last measure, while wrapping
+            this.unplaced.push({ m: this.measure, width: contentWidth });
             this.measure = null;
-            this.justifyLine(this.lines.length - 1);
         }
+        // Fork: the measures onto lines -- unless alignSystem() is to lay this part
+        // out together with the others; it then finishes the pass.
+        if (wrap && this.config.layoutLater) return activeNotePosition;
+        if (wrap) this.placeDrawnMeasures();
+        this.finishPass(contentWidth, maxHeight);
+    }
+
+    return activeNotePosition;
+  }
+
+  /**
+   * Fork: ends a drawing pass once its measures are on their lines: settles a
+   * hairpin nothing closed, stacks the lines, and sizes the SVG to what was
+   * drawn. `contentWidth` is how far the pass drew on one line,
+   * `maxHeightBefore` how far below the baseline the score reached before it.
+   */
+  private finishPass(contentWidth: number, maxHeightBefore: number): void {
+        const wrap = this.wraps();
+        let maxHeight = maxHeightBefore;
+        let minHeight = 0; // Max extent above baseline (negative y)
 
         // Fork: settle a hairpin left open by the last note before measuring,
         // since dropping its mark changes the bounds the height comes from.
@@ -1253,9 +1425,6 @@ export class JianpuSVGRender {
             this.height = Math.max(this.height, (maxHeight - minHeight) + this.config.noteHeight); // Add buffer
         }
         this.updateLayout(contentWidth);
-    }
-
-    return activeNotePosition;
   }
 
   /**
@@ -1295,7 +1464,7 @@ export class JianpuSVGRender {
        const blockGroup = createSVGGroupChild(this.target(), `block-${block.start}`);
        blockGroup.setAttribute('data-block-start', `${block.start}`); // For later lookup
        if (this.measure) {   // fork: justifying the line moves the block by where it starts
-           this.measure.blocks.push({ g: blockGroup, x, ideal: 0, min: 0, k: 0 });
+           this.measure.blocks.push({ g: blockGroup, x, ideal: 0, min: 0, k: 0, t: block.start, length: block.length, head: 0 });
            this.blockAt = x;
        }
 
@@ -1377,7 +1546,8 @@ export class JianpuSVGRender {
             const { ideal, k } = this.spacing(block);
             const min = blockWidth + contentWidth + this.staffSpace * 0.1 + this.nextOverhang;
             blockWidth = Math.max(ideal, min);
-            Object.assign(this.measure.blocks[this.measure.blocks.length - 1], { ideal, min, k });
+            Object.assign(this.measure.blocks[this.measure.blocks.length - 1],
+                          { ideal, min, k, head: this.headWidth(block) });
         } else if (isCompact) {
             // Total width is accumulated width of bar, signature, and content
             blockWidth += contentWidth;
