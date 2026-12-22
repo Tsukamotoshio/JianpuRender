@@ -267,6 +267,12 @@ export class JianpuSVGRender {
   private pendingHairpins: PendingHairpin[] = [];
   // Fork: the measures drawn in this pass, waiting to go onto lines, and how wide each is
   private unplaced: Array<{ m: MeasureFrame; width: number }> = [];
+  // Fork: laid out as one part of a system (alignSystem): whether its lines print
+  // bar numbers (only the top part's do), and where its signature row sits when
+  // not at the top left of its SVG.
+  private barNumbers = true;
+  private overlayX = 0;
+  private overlayY: number | null = null;
 
   // State
   private signaturesBlinking: boolean;
@@ -424,6 +430,9 @@ export class JianpuSVGRender {
     this.pendingTies = [];
     this.pendingHairpins = [];
     this.unplaced = [];
+    this.barNumbers = true;
+    this.overlayX = 0;
+    this.overlayY = null;
     this.div.style.position = 'relative'; // Needed for overlay positioning
     this.div.style.overflow = 'hidden'; // Hide internal scrollbars if parentElement scrolls
 
@@ -853,13 +862,20 @@ export class JianpuSVGRender {
    * system: every measure on shared columns (see measureColumns()), so that
    * notes that start together line up and every part's barlines fall in the
    * same place; the same line breaks for all; and each line justified once,
-   * for all of them. Each part keeps its own SVG -- they are stacked one
-   * above the other by whoever holds them. Takes the renderers made with
+   * for all of them. Line k of every part then goes into system k, the parts
+   * in order, one below the other (see stackSystem()). Each part keeps its
+   * own SVG, all of them the same size and in the same coordinates: whoever
+   * holds them lays them on top of each other. Takes the renderers made with
    * lineWidth and layoutLater, after they have drawn; ignores any other.
+   * Returns whether it laid them out as one system. It does not when it laid
+   * out each part on its own (see below), when some of `parts` were not its
+   * to lay out, or when a measure is wider than a line, so that every part
+   * scrolls sideways on its own; the parts are then each stacked as before,
+   * to be shown one below the other.
    */
-  public static alignSystem(parts: JianpuSVGRender[]): void {
+  public static alignSystem(parts: JianpuSVGRender[]): boolean {
     const live = parts.filter((r) => !r.destroyed && r.wraps() && r.config.layoutLater);
-    if (!live.length) return;
+    if (!live.length) return false;
     // A measure is matched across the parts by its number. That is only sound when a
     // number names the same span of time in every part: each part numbers a measure
     // once, and every part that has measure n starts it at the same time. Otherwise
@@ -886,15 +902,15 @@ export class JianpuSVGRender {
         r.placeDrawnMeasures();
         r.finishPass(0, 0);   // while wrapping it takes the width from the lines
       }
-      return;
+      return false;
     }
     const staffSpace = live[0].staffSpace;
     const lineWidth = Math.min(...live.map((r) => r.config.lineWidth));
     const lineStartX = Math.max(...live.map((r) => r.lineStartX));
-    for (const r of live) {
+    live.forEach((r) => {
       r.unplaced = [];
       r.lineStartX = lineStartX;
-    }
+    });
     const framesOf = drawn.map((frames) => frames!);   // none is null once matched
     const numbers = Array.from(starts.keys()).sort((a, b) => a - b);
     const shortest = commonShortestOf(numbers.map((n) => {
@@ -938,8 +954,8 @@ export class JianpuSVGRender {
       x += m.width;
     }
 
-    lines.forEach((line, k) => {
-      // Justified as justifyLine() justifies one part's line, on the shared springs.
+    // Justified as justifyLine() justifies one part's line, on the shared springs.
+    const justified = lines.map((line) => {
       const last = line[line.length - 1];
       const natural = last.offset + last.closeX;
       const barSpring = staffSpace * 0.45;
@@ -956,7 +972,20 @@ export class JianpuSVGRender {
         before = shifts[shifts.length - 1] + (i < bars ? force * barSpring : 0);
         return shifts;
       });
+      return { last, end, moved };
+    });
+    // 只在每个声部都归它排、且没有一行比行宽还宽时叠成系统：一小节宽过一行时各声部的 SVG
+    // 都比谱表宽，各自横向滚动；叠在一起的几个滚动条互相盖住、各滚各的，同一系统里的声部
+    // 就错开了。这时退回 V2g 的样子——仍按共享的列对齐，但各声部一个接一个地排。
+    // 容差一个线宽：两端对齐压到弹簧下限时行尾会多出零点几像素，那不算放不下。
+    const stack = live.length === parts.length
+        && justified.every(({ end }) => end <= lineWidth + 1e-6);
+    live.forEach((r, p) => {
+      r.barNumbers = !stack || p === 0;   // LilyPond numbers a system once, over its top staff
+    });
 
+    lines.forEach((line, k) => {
+      const { last, end, moved } = justified[k];
       live.forEach((r, p) => {
         const lineInfo = k === 0 && r.lines.length ? r.lines[0] : r.newLine();
         // Where each of this part's points now is, relative to where it was drawn:
@@ -998,8 +1027,103 @@ export class JianpuSVGRender {
         r.applyLine(k);
       });
     });
+    // Hairpins left open are settled before the lines are measured: dropping their marks changes the bounds.
+    for (const r of live) r.finishOpenHairpin();
     // While wrapping, finishPass() takes the width from the lines and ignores the height before.
-    for (const r of live) r.finishPass(0, 0);
+    if (!stack) {
+      for (const r of live) r.finishPass(0, 0);
+      return false;
+    }
+    JianpuSVGRender.stackSystem(live);
+    for (const r of live) r.finishPass(0, 0, true);
+    // Every SVG as tall as the lowest part needs, so that they lie on top of each other.
+    const height = Math.max(...live.map((r) => r.height));
+    for (const r of live) {
+      r.height = height;
+      r.updateLayout();
+    }
+    return true;
+  }
+
+  /**
+   * Fork: stacks the lines of the parts alignSystem() laid out, system by
+   * system: in system k line k of each part, in order. As in LilyPond's PDF
+   * (jianpu-ly's staves), the staves of a system sit closer together than
+   * the systems do -- about 9 staff spaces from one part's digits to the
+   * next's, against about 12 from the last part of a system to the first of
+   * the next -- so a system's staves sit at 3/4 of the pitch between
+   * systems, the pitch stackLines() keeps between the lines of one part.
+   * Either is widened, as there, when what hangs below one line and what
+   * rises above the next need the room; the first line of a part below the
+   * top one also has its signature row above it, moved right of the line
+   * that marks the system (below), which would otherwise cross it. Coordinates are the SVG's,
+   * which all the parts share; each part's lines are drawn from its own
+   * musicTop(). A system is marked by a thin line down its left edge, from
+   * the top of its first staff's barlines to the bottom of its last's
+   * (LilyPond's SystemStartBar).
+   */
+  private static stackSystem(parts: JianpuSVGRender[]): void {
+    const noteHeight = parts[0].config.noteHeight;
+    const between = noteHeight * 4;
+    const within = between * 3 / 4;
+    const gap = noteHeight * 0.6;
+    // Measure every line before moving any: each move would force a new layout.
+    const boxes = parts.map((r) => r.lines.map((line) => {
+      try {
+        const box = line.g.getBBox();
+        return { top: box.y, bottom: box.y + box.height };
+      } catch (e) {
+        return { top: 0, bottom: 0 };   // not rendered
+      }
+    }));
+    // 签名行画在 overlay 里，基线在第一行数字之上 lift 处（musicTop() 与 updateLayout() 的差）
+    const lift = (r: JianpuSVGRender) => r.musicTop() - r.headerHeight - r.yBaseline;
+    const signatureTop = parts.map((r) => {
+      try {
+        const box = r.overlayG.getBBox();
+        return box.height > 0 ? box.y - lift(r) : 0;
+      } catch (e) {
+        return 0;
+      }
+    });
+    const lineCount = Math.max(...parts.map((r) => r.lines.length));
+    const at: number[][] = parts.map(() => []);   // where line k of part p sits, in SVG y
+    let previous: { y: number; bottom: number } | null = null;
+    for (let k = 0; k < lineCount; k++) {
+      parts.forEach((r, p) => {
+        const box = boxes[p][k];
+        if (!box) return;
+        let y = r.musicTop();
+        if (previous) {
+          const top = k === 0 ? Math.min(box.top, signatureTop[p]) : box.top;
+          y = Math.max(previous.y + (p === 0 ? between : within), previous.y + previous.bottom - top + gap);
+        }
+        at[p][k] = y;
+        r.lines[k].g.setAttribute('transform', `translate(0, ${y - r.musicTop()})`);
+        if (k === 0 && p > 0) {
+          // 下面声部的签名行落在系统起始竖线经过的地方，挪到线的右边
+          r.overlayY = y - lift(r);
+          r.overlayX = r.staffStartX() + r.staffSpace;
+        }
+        previous = { y, bottom: box.bottom };
+      });
+    }
+    if (parts.length < 2) return;
+    // 系统起始竖线画在最上面那个声部里；它的坐标从自己的 musicTop() 算起
+    const top = parts[0];
+    const last = parts.length - 1;
+    const half = noteHeight;   // a barline is 2 noteHeights tall, centred on the digits (see barScaleY())
+    for (let k = 0; k < lineCount; k++) {
+      const y0 = at[0][k];
+      const y1 = at[last][k];
+      if (y0 === undefined || y1 === undefined) continue;
+      const x = top.staffStartX();
+      const bar = document.createElementNS(SVGNS, 'path');
+      bar.setAttribute('d', `M ${x} ${y0 - half - top.musicTop()} V ${y1 + half - top.musicTop()}`);
+      setStroke(bar, top.config.noteColor, LINE_STROKE_WIDTH);
+      bar.setAttribute('data-system-start', `${k}`);
+      top.musicG.appendChild(bar);
+    }
   }
 
   /**
@@ -1114,7 +1238,7 @@ export class JianpuSVGRender {
    */
   private drawBarNumber(k: number, incoming: SVGPathElement[]): void {
     const line = this.lines[k];
-    if (k === 0 || !line.measures.length) return;
+    if (k === 0 || !line.measures.length || !this.barNumbers) return;
     const n = printedBarNumber(line.measures[0].number, !!this.jianpuInfo.anacrusis);
     const size = this.barNumberFontSize();
     const middleToBaseline = 0.26;
@@ -1179,9 +1303,11 @@ export class JianpuSVGRender {
         this.mainSVG.setAttribute('height', `${this.height}`);
         this.mainG.setAttribute('transform', `translate(0, ${this.musicTop()})`); // 增加垂直间距
    
-        this.overlaySVG.setAttribute('width', '200');
+        this.overlaySVG.setAttribute('width', `${200 + this.overlayX}`);
         this.overlaySVG.setAttribute('height', `${this.height}`);
-        this.overlayG.setAttribute('transform', `translate(0, ${this.headerHeight + this.yBaseline})`); // 签名保持原位置
+        // 签名保持原位置；系统里下面的声部例外，跟着它自己的第一行走（见 stackSystem）
+        this.overlayG.setAttribute('transform',
+          `translate(${this.overlayX}, ${this.overlayY ?? this.headerHeight + this.yBaseline})`);
    }
 
   /**
@@ -1376,8 +1502,9 @@ export class JianpuSVGRender {
    * hairpin nothing closed, stacks the lines, and sizes the SVG to what was
    * drawn. `contentWidth` is how far the pass drew on one line,
    * `maxHeightBefore` how far below the baseline the score reached before it.
+   * `stacked`: the lines are already stacked (see stackSystem()).
    */
-  private finishPass(contentWidth: number, maxHeightBefore: number): void {
+  private finishPass(contentWidth: number, maxHeightBefore: number, stacked = false): void {
         const wrap = this.wraps();
         let maxHeight = maxHeightBefore;
         let minHeight = 0; // Max extent above baseline (negative y)
@@ -1387,7 +1514,7 @@ export class JianpuSVGRender {
         this.finishOpenHairpin();
 
         if (wrap) {
-            this.stackLines();
+            if (!stacked) this.stackLines();
             // As wide as the lines are meant to be; wider only for a measure that
             // could not fit on a line of its own. A line ends at its last barline --
             // the room after it belongs to the next measure, which is on the next line.
