@@ -135,6 +135,23 @@
    return width;
  }
 
+ /** Memoized bounds of drawn paths, keyed by their path data. */
+ const shapeBoxCache = new Map<string, { y: number; height: number }>();
+
+ /**
+  * The vertical bounds of a path in its own coordinates (before its transform),
+  * memoized by its path data: like measureSVGTextWidth(), to spare the forced
+  * layout. An empty box is not cached (the path is not laid out).
+  */
+ export function shapeBox(path: SVGPathElement): { y: number; height: number } {
+   const d = path.getAttribute('d') ?? '';
+   const cached = shapeBoxCache.get(d);
+   if (cached) return cached;
+   const { y, height } = path.getBBox();
+   if (height > 0) shapeBoxCache.set(d, { y, height });
+   return { y, height };
+ }
+
  /**
   * Creates a SVG group ('g') element and appends it to a parent.
   * @param parent The parent SVG element

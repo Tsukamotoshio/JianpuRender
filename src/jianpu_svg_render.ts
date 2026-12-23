@@ -28,7 +28,7 @@ import {
 
 import {
   SVGNS, drawSVGPath, drawSVGText, createSVGGroupChild, setBlinkAnimation,
-  setStroke, highlightElement, resetElementHighlight, measureSVGTextWidth
+  setStroke, highlightElement, resetElementHighlight, measureSVGTextWidth, shapeBox
 } from './svg_tools';
 
 import  {
@@ -281,6 +281,7 @@ export class JianpuSVGRender {
   private overlayG: SVGGElement;     // Group within overlaySVG
   private headerG: SVGGElement;      // Fork: title block at the top of mainSVG, above mainG
   private headerHeight = 0;          // Fork: height the title block takes; everything else sits below it
+  private musicBottom: number | null = null;   // Fork: lowest point drawn, for wrapping (see reachDown); null: nothing
   private headerMinWidth = 0;        // Fork: the title block's width, so a short score still holds it
   private leftMargin = 0;            // Fork: room before the first note for its accidental
   private lineStartX = 0;            // Fork: where a wrapped line's music starts (room for its bar number)
@@ -590,7 +591,7 @@ export class JianpuSVGRender {
     const room = visible - 2 * this.leftMargin;
     // Too wide for the line: smaller until it fits, on the same baseline.
     const fit = (el: SVGTextElement, size: number) => {
-      const w = el.getBBox().width;
+      const w = measureSVGTextWidth(el, el.textContent ?? '', `${size}px`);
       if (w > room && room > 0) el.setAttribute('font-size', `${size * room / w}px`);
     };
     y += titleSize;
@@ -1179,6 +1180,7 @@ export class JianpuSVGRender {
     });
     const lineCount = Math.max(...parts.map((r) => r.lines.length));
     const at: number[][] = parts.map(() => []);   // where line k of part p sits, in SVG y
+    parts.forEach((r) => { r.musicBottom = null; });
     let previous: { y: number; bottom: number; gap: number } | null = null;
     for (let k = 0; k < lineCount; k++) {
       parts.forEach((r, p) => {
@@ -1191,6 +1193,7 @@ export class JianpuSVGRender {
         }
         at[p][k] = y;
         r.lines[k].g.setAttribute('transform', `translate(0, ${y - r.musicTop()})`);
+        r.reachDown(y - r.musicTop(), box);
         if (k === 0 && p > 0) {
           // 下面声部的签名行落在系统起始竖线经过的地方，挪到线的右边
           r.overlayY = y - lift(r);
@@ -1214,6 +1217,7 @@ export class JianpuSVGRender {
       setStroke(bar, top.config.noteColor, LINE_STROKE_WIDTH);
       bar.setAttribute('data-system-start', `${k}`);
       top.musicG.appendChild(bar);
+      top.reachDown(y1 - top.musicTop(), { top: -half, bottom: half });
     }
   }
 
@@ -1339,7 +1343,7 @@ export class JianpuSVGRender {
     for (const arc of incoming) {
       let top: number;
       try {
-        const box = arc.getBBox();
+        const box = shapeBox(arc);
         // the arc's own transform: translate(x, y) scale(sx, sy), y and sy as drawTieSpan gives them
         top = -this.config.noteHeight * 1.2 + box.y * (this.config.noteHeight / PATH_SCALE) * 1.6;
       } catch (e) {
@@ -1370,10 +1374,17 @@ export class JianpuSVGRender {
       }
     });
     let y = 0;
+    this.musicBottom = null;
     this.lines.forEach((line, k) => {
       if (k > 0) y += Math.max(pitch, boxes[k - 1].bottom - boxes[k].top + gap(k - 1));
       line.g.setAttribute('transform', `translate(0, ${y})`);
+      this.reachDown(y, boxes[k]);
     });
+  }
+
+  /** Fork: the music reaches down to `box`, measured in a line that sits at `y`. An empty box counts for nothing. */
+  private reachDown(y: number, box: { top: number; bottom: number }): void {
+    if (box.bottom > box.top) this.musicBottom = Math.max(this.musicBottom ?? -Infinity, y + box.bottom);
   }
 
   /** Updates SVG and container dimensions */
@@ -1626,23 +1637,27 @@ export class JianpuSVGRender {
         // musicG rather than into a block group (bar lines, merged beam bars),
         // so the resulting bounds can only ever be equal or slightly taller,
         // never tighter: no risk of clipping content that used to fit.
-        let musicBottom = this.config.noteHeight * 1.5;   // fork: lowest point drawn, for wrapping
-        try {
-            const musicBox = this.musicG.getBBox();
-            if (musicBox.height > 0) {
-                minHeight = Math.min(minHeight, musicBox.y);
-                maxHeight = Math.max(maxHeight, musicBox.y + musicBox.height);
-                musicBottom = musicBox.y + musicBox.height;
+        // Fork: a wrapped score's lines were measured one by one when they were
+        // stacked; measuring again now that they have moved would lay the whole
+        // score out a second time.
+        if (!wrap) {
+            try {
+                const musicBox = this.musicG.getBBox();
+                if (musicBox.height > 0) {
+                    minHeight = Math.min(minHeight, musicBox.y);
+                    maxHeight = Math.max(maxHeight, musicBox.y + musicBox.height);
+                }
+            } catch (e) {
+                // Ignore getBBox error if the group is not rendered (display:none)
+                // or has no graphical content yet.
             }
-        } catch (e) {
-            // Ignore getBBox error if the group is not rendered (display:none)
-            // or has no graphical content yet.
         }
 
         // Update overall layout based on new content bounds
         if (wrap) {
             // Fork: down to the bottom of the last line, from where the first one sits.
-            this.height = Math.max(this.height, this.musicTop() + musicBottom + this.config.noteHeight * 0.5);
+            this.height = Math.max(this.height, this.musicTop() + (this.musicBottom ?? this.config.noteHeight * 1.5)
+                + this.config.noteHeight * 0.5);
         } else {
             this.height = Math.max(this.height, (maxHeight - minHeight) + this.config.noteHeight); // Add buffer
         }
