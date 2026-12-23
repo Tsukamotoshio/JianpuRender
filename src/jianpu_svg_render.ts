@@ -21,7 +21,9 @@ import {
   FONT_SIZE_MULTIPLIER, SMALL_FONT_SIZE_MULTIPLIER, DURATION_LINE_SCALES,
   DYNAMIC_Y_FACTOR, DYNAMIC_FONT_SIZE_MULTIPLIER,
   HAIRPIN_HEIGHT_FACTOR, HAIRPIN_GAP_FACTOR,
-  LYRIC_OFFSET_FACTOR
+  LYRIC_OFFSET_FACTOR, WORD_GAP, HYPHEN_GAP, VERSE_PITCH, STANZA_PADDING, LYRIC_LINE_GAP, LYRIC_ASCENT,
+  HANZI_ASCENT,
+  MIDDLE_TO_BASELINE
 } from './render_constants';
 
 import {
@@ -38,11 +40,12 @@ import  {
 import { printedBarNumber } from './bar_numbers';
 
 import {
-  PartBlock, commonShortestOf, durationSpace, lineForce, lineGrowth, measureColumns, springGrowth
+  PartBlock, Syllable, commonShortestOf, durationSpace, lineForce, lineGrowth, measureColumns,
+  spaceSyllables, springGrowth
 } from './system_spacing';
 
 import {
-  JianpuInfo, TimeSignatureInfo, NoteInfo,
+  JianpuInfo, TimeSignatureInfo, NoteInfo, LyricInfo,
    DEFAULT_TIME_SIGNATURE
 } from './jianpu_info';
 
@@ -147,7 +150,7 @@ interface MeasureFrame {
    * length in quarters, and the width of its head (see headWidth()).
    */
   blocks: Array<{ g: SVGGElement; x: number; ideal: number; min: number; k: number;
-                  t: number; length: number; head: number }>;
+                  t: number; length: number; head: number; held?: number }>;
   /** How far justifying its line has moved this measure's start. */
   shiftStart: number;
   /** `at`: where the springs that move it end, when not at `x` (the final barline's thin line). */
@@ -155,6 +158,27 @@ interface MeasureFrame {
   beams: Array<{ group: BeamGroup; anchors: Array<{ x: number; width: number; at: number }> }>;
   /** x of its closing barline (the score's final barline for the last measure). */
   closingBarX?: number;
+  /** Its lyrics, placed once every line is settled (see placeLyrics()). */
+  syllables: DrawnSyllable[];
+  /** What is drawn below its digits, for the lyrics to clear: moves with the block that starts at `at`. */
+  under: Array<{ x0: number; x1: number; bottom: number; at: number; el?: SVGElement }>;
+}
+
+/**
+ * Fork: one verse's syllable under one note, while wrapping; all x relative
+ * to the measure, moving with the note's block, which starts at `at`.
+ */
+interface DrawnSyllable {
+  verse: number;
+  /** Index of the note's block in its measure. */
+  block: number;
+  at: number;
+  /** The text's left edge and width; `el` null for a verse number on a note without a syllable. */
+  x: number;
+  width: number;
+  el: SVGTextElement | null;
+  hyphen: boolean;
+  stanza: { el: SVGTextElement; width: number } | null;
 }
 
 /**
@@ -169,6 +193,10 @@ interface LineInfo {
   measures: MeasureFrame[];
   shift?: (m: MeasureFrame, x: number) => number;
   end?: number;
+  /** How far the line's first note is moved right for a syllable reaching left of it (see spaceSyllables). */
+  lead: number;
+  /** The hairpin pieces drawn on it, in line coordinates. */
+  hairpins: Array<{ x0: number; x1: number }>;
 }
 
 /** Internal structure to track visual elements tied together (e.g., across blocks). */
@@ -272,6 +300,8 @@ export class JianpuSVGRender {
   // not at the top left of its SVG.
   private barNumbers = true;
   private overlayX = 0;
+  // Fork: whether any lyrics have been drawn while wrapping.
+  private sung = false;
   private overlayY: number | null = null;
 
   // State
@@ -431,6 +461,7 @@ export class JianpuSVGRender {
     this.pendingHairpins = [];
     this.unplaced = [];
     this.barNumbers = true;
+    this.sung = false;
     this.overlayX = 0;
     this.overlayY = null;
     this.div.style.position = 'relative'; // Needed for overlay positioning
@@ -744,7 +775,7 @@ export class JianpuSVGRender {
   private newLine(): LineInfo {
     const g = createSVGGroupChild(this.musicG);
     g.setAttribute('data-line', `${this.lines.length}`);
-    const line: LineInfo = { g, x: this.lineStartX, measures: [] };
+    const line: LineInfo = { g, x: this.lineStartX, measures: [], lead: 0, hairpins: [] };
     this.lines.push(line);
     return line;
   }
@@ -756,7 +787,7 @@ export class JianpuSVGRender {
     g.setAttribute('data-measure', `${Math.floor(block.measureNumber)}`);
     // line -1 until placed: justifying the line before must not take it (or what ends in it) for its own.
     this.measure = { g, number: Math.floor(block.measureNumber + 1e-6), line: -1, offset: 0, width: 0,
-                     blocks: [], shiftStart: 0, bars: [], beams: [] };
+                     blocks: [], shiftStart: 0, bars: [], beams: [], syllables: [], under: [] };
   }
 
   /**
@@ -782,7 +813,10 @@ export class JianpuSVGRender {
     let line = this.lines[this.lines.length - 1];
     // It fits if its closing barline does; the space after that only matters mid-line.
     const end = m.closingBarX !== undefined ? m.closingBarX + LINE_STROKE_WIDTH / 2 : width;
-    if (line.measures.length > 0 && line.x + end > this.config.lineWidth) {
+    m.width = width;
+    if (line.measures.length > 0
+        && line.x + end + this.spaceLyrics([...line.measures, m]).widening > this.config.lineWidth) {
+      line.lead = this.spaceLyrics(line.measures).lead;   // back to what it needs without m
       this.justifyLine(this.lines.length - 1, false);
       line = this.newLine();
     }
@@ -790,10 +824,41 @@ export class JianpuSVGRender {
     if (m.g.parentNode !== line.g) line.g.appendChild(m.g);
     m.line = this.lines.length - 1;
     m.offset = line.x;
-    m.width = width;
     m.g.setAttribute('transform', `translate(${m.offset}, 0)`);
     line.x += width;
     line.measures.push(m);
+    line.lead = this.spaceLyrics(line.measures).lead;
+  }
+
+  /**
+   * Fork: holds the springs of a line of `measures` out as far as their lyrics
+   * need (see spaceSyllables). `lead` is how far its first note must move
+   * right; `widening` how much longer all this makes the line.
+   */
+  private spaceLyrics(measures: MeasureFrame[]): { lead: number; widening: number } {
+    if (!measures.some((m) => m.syllables.length > 0)) {
+      // A measure may come from being tried on a line with lyrics, which held its springs out.
+      if (this.sung) for (const m of measures) for (const b of m.blocks) b.held = undefined;
+      return { lead: 0, widening: 0 };
+    }
+    const lead = spaceSyllables(measures.map((m) => ({
+      springs: m.blocks,
+      after: m.width - m.blocks.reduce((sum, b) => sum + Math.max(b.min, b.ideal), 0),
+      syllables: m.syllables.map((s) => this.syllableExtent(s, s.block, 0)),
+    })), 2 * this.staffSpace, WORD_GAP * this.staffSpace, HYPHEN_GAP * this.staffSpace);
+    return { lead, widening: lead + lineGrowth(measures.map((m) => m.blocks), 0, 0, 0) };
+  }
+
+  /**
+   * Fork: a syllable as spaceSyllables() takes it, on column `at`, in part
+   * `part`. Its text stays right of the staff's left edge; its verse number
+   * may hang in the gutter before that, as LilyPond's does in the margin.
+   */
+  private syllableExtent(s: DrawnSyllable, at: number, part: number): Syllable {
+    const left = s.at - s.x;
+    const stanza = s.stanza ? left + this.staffSpace * STANZA_PADDING + s.stanza.width : 0;
+    return { at, lane: `${part}:${s.verse}`, left, right: s.x + s.width - s.at,
+             reach: Math.max(left, stanza - this.staffStartX() + 1), hyphen: s.hyphen };
   }
 
   /**
@@ -822,8 +887,8 @@ export class JianpuSVGRender {
     const bars = line.measures.length - 1;
     const springs = line.measures.map((m) => m.blocks);
     const onlyLine = final && k === 0 && this.lines.length === 1;
-    const force = onlyLine ? 0 : lineForce(springs, target - natural, barSpring, bars);
-    let before = 0;
+    const force = onlyLine ? 0 : lineForce(springs, target - natural - line.lead, barSpring, bars);
+    let before = line.lead;
     line.measures.forEach((m, i) => {
       m.shiftStart = before;
       before += m.blocks.reduce((sum, b) => sum + springGrowth(b, force), 0);
@@ -831,7 +896,7 @@ export class JianpuSVGRender {
     });
     line.shift = (m: MeasureFrame, x: number) =>
       m.blocks.reduce((sum, b) => (b.x < x - 1e-6 ? sum + springGrowth(b, force) : sum), m.shiftStart);
-    line.end = natural + lineGrowth(springs, force, barSpring, bars);
+    line.end = natural + line.lead + lineGrowth(springs, force, barSpring, bars);
     this.applyLine(k);
   }
 
@@ -938,14 +1003,35 @@ export class JianpuSVGRender {
       for (const s of columns.springs) xs.push(xs[xs.length - 1] + Math.max(s.ideal, s.min));
       const closeX = xs[xs.length - 1] + LINE_STROKE_WIDTH / 2;
       const after = Math.max(...frames.map((f) => (f ? f.width - (f.m.closingBarX ?? f.width) : 0)));
-      return { frames, columns, xs, closeX, width: closeX + after, offset: 0 };
+      // Every part's syllables, each on the shared column its note starts at.
+      const syllables: Syllable[] = [];
+      frames.forEach((f, p) => {
+        if (!f) return;
+        for (const s of f.m.syllables) {
+          const t = f.m.blocks[s.block].t - f.m.blocks[0].t;
+          const c = columns.times.findIndex((ct) => Math.abs(ct - t) < 1e-6);
+          syllables.push(live[p].syllableExtent(s, Math.max(0, c), p));
+        }
+      });
+      const width = closeX + after;
+      return { frames, columns, xs, closeX, width, offset: 0, springs: columns.springs, syllables,
+               after: width - xs[xs.length - 1] };
     });
+    // As spaceLyrics() does for one part.
+    const sung = measures.some((m) => m.syllables.length > 0);
+    const spaceLyrics = (line: typeof measures) => {
+      if (!sung) return { lead: 0, widening: 0 };
+      const lead = spaceSyllables(line, 2 * staffSpace, WORD_GAP * staffSpace, HYPHEN_GAP * staffSpace);
+      return { lead, widening: lead + lineGrowth(line.map((m) => m.springs), 0, 0, 0) };
+    };
 
     // Line breaks, as placeMeasure() makes them for one part.
     const lines: Array<typeof measures> = [[]];
     let x = lineStartX;
     for (const m of measures) {
-      if (lines[lines.length - 1].length > 0 && x + m.closeX + LINE_STROKE_WIDTH / 2 > lineWidth) {
+      const line = lines[lines.length - 1];
+      if (line.length > 0
+          && x + m.closeX + LINE_STROKE_WIDTH / 2 + spaceLyrics([...line, m]).widening > lineWidth) {
         lines.push([]);
         x = lineStartX;
       }
@@ -957,14 +1043,15 @@ export class JianpuSVGRender {
     // Justified as justifyLine() justifies one part's line, on the shared springs.
     const justified = lines.map((line) => {
       const last = line[line.length - 1];
-      const natural = last.offset + last.closeX;
+      const { lead } = spaceLyrics(line);
+      const natural = last.offset + last.closeX + lead;
       const barSpring = staffSpace * 0.45;
       const bars = line.length - 1;
       const springs = line.map((m) => m.columns.springs);
       const onlyLine = lines.length === 1;
       const force = onlyLine ? 0 : lineForce(springs, lineWidth - LINE_STROKE_WIDTH - natural, barSpring, bars);
       const end = natural + lineGrowth(springs, force, barSpring, bars);
-      let before = 0;
+      let before = lead;
       // How far each column, and the closing barline, of each measure has moved.
       const moved = line.map((m, i) => {
         const shifts = [before];
@@ -1034,6 +1121,7 @@ export class JianpuSVGRender {
       for (const r of live) r.finishPass(0, 0);
       return false;
     }
+    for (const r of live) r.placeLyrics();
     JianpuSVGRender.stackSystem(live);
     for (const r of live) r.finishPass(0, 0, true);
     // Every SVG as tall as the lowest part needs, so that they lie on top of each other.
@@ -1066,7 +1154,10 @@ export class JianpuSVGRender {
     const noteHeight = parts[0].config.noteHeight;
     const between = noteHeight * 4;
     const within = between * 3 / 4;
-    const gap = noteHeight * 0.6;
+    // Below a line with lyrics more, so that they read as that line's: see stackLines(). Within a
+    // system LilyPond's Lyrics keep `nonstaff-unrelatedstaff-spacing` padding 1.5 from the next staff.
+    const gapBelow = (r: JianpuSVGRender, k: number, last: boolean) => (!r.sings(k) ? noteHeight * 0.6
+      : (last ? LYRIC_LINE_GAP : 1.5) * r.staffSpace);
     // Measure every line before moving any: each move would force a new layout.
     const boxes = parts.map((r) => r.lines.map((line) => {
       try {
@@ -1088,7 +1179,7 @@ export class JianpuSVGRender {
     });
     const lineCount = Math.max(...parts.map((r) => r.lines.length));
     const at: number[][] = parts.map(() => []);   // where line k of part p sits, in SVG y
-    let previous: { y: number; bottom: number } | null = null;
+    let previous: { y: number; bottom: number; gap: number } | null = null;
     for (let k = 0; k < lineCount; k++) {
       parts.forEach((r, p) => {
         const box = boxes[p][k];
@@ -1096,7 +1187,7 @@ export class JianpuSVGRender {
         let y = r.musicTop();
         if (previous) {
           const top = k === 0 ? Math.min(box.top, signatureTop[p]) : box.top;
-          y = Math.max(previous.y + (p === 0 ? between : within), previous.y + previous.bottom - top + gap);
+          y = Math.max(previous.y + (p === 0 ? between : within), previous.y + previous.bottom - top + previous.gap);
         }
         at[p][k] = y;
         r.lines[k].g.setAttribute('transform', `translate(0, ${y - r.musicTop()})`);
@@ -1105,7 +1196,7 @@ export class JianpuSVGRender {
           r.overlayY = y - lift(r);
           r.overlayX = r.staffStartX() + r.staffSpace;
         }
-        previous = { y, bottom: box.bottom };
+        previous = { y, bottom: box.bottom, gap: gapBelow(r, k, p === parts.length - 1) };
       });
     }
     if (parts.length < 2) return;
@@ -1183,6 +1274,7 @@ export class JianpuSVGRender {
           : [first ? 0 : 1 / 3, last ? 1 : 2 / 3];
         this.drawHairpin({ direction: h.direction, xFrom: x0 }, x1, this.lines[j].g,
                          pieces.length > 1 ? openings : undefined);
+        this.lines[j].hairpins.push({ x0, x1 });
       });
       return false;
     });
@@ -1241,7 +1333,7 @@ export class JianpuSVGRender {
     if (k === 0 || !line.measures.length || !this.barNumbers) return;
     const n = printedBarNumber(line.measures[0].number, !!this.jianpuInfo.anacrusis);
     const size = this.barNumberFontSize();
-    const middleToBaseline = 0.26;
+    const middleToBaseline = MIDDLE_TO_BASELINE;
     const nf = this.numberFontSize;
     let y = nf * middleToBaseline - nf * 0.693 - size * middleToBaseline;
     for (const arc of incoming) {
@@ -1267,7 +1359,7 @@ export class JianpuSVGRender {
    */
   private stackLines(): void {
     const pitch = this.config.noteHeight * 4;
-    const gap = this.config.noteHeight * 0.6;
+    const gap = (k: number) => (this.sings(k) ? LYRIC_LINE_GAP * this.staffSpace : this.config.noteHeight * 0.6);
     // Measure every line before moving any: each move would force a new layout.
     const boxes = this.lines.map((line) => {
       try {
@@ -1279,7 +1371,7 @@ export class JianpuSVGRender {
     });
     let y = 0;
     this.lines.forEach((line, k) => {
-      if (k > 0) y += Math.max(pitch, boxes[k - 1].bottom - boxes[k].top + gap);
+      if (k > 0) y += Math.max(pitch, boxes[k - 1].bottom - boxes[k].top + gap(k - 1));
       line.g.setAttribute('transform', `translate(0, ${y})`);
     });
   }
@@ -1514,7 +1606,10 @@ export class JianpuSVGRender {
         this.finishOpenHairpin();
 
         if (wrap) {
-            if (!stacked) this.stackLines();
+            if (!stacked) {
+                this.placeLyrics();
+                this.stackLines();
+            }
             // As wide as the lines are meant to be; wider only for a measure that
             // could not fit on a line of its own. A line ends at its last barline --
             // the room after it belongs to the next measure, which is on the next line.
@@ -1914,7 +2009,14 @@ private drawNotes(
         // tied continuations (note.tiedFrom set) carry no lyric: the syllable
         // stays on the first segment of the tie chain. Rest blocks never
         // reach this loop (drawRest has no lyric handling).
-        if (note.lyric && !note.tiedFrom) {
+        if (this.measure) {
+            // Fork: wrapping -- every verse, placed once the lines are settled. The widening
+            // below is not for these: a syllable reaches under the notes beside it that have
+            // none, and spaceLyrics() keeps it clear of the next one.
+            if (note.lyrics) this.drawSyllables(note.lyrics, noteStartX, noteWidth);
+            this.recordUnder(block, noteStartX, noteWidth, note.octaveDot < 0 && !augmentationDash
+                ? -note.octaveDot : 0, markEl);
+        } else if (note.lyric && !note.tiedFrom) {
             const lyricY = this.config.noteHeight * LYRIC_OFFSET_FACTOR;
             const lyricCenterX = noteStartX + noteWidth / 2;
             const lyricText = drawSVGText(noteG, note.lyric, lyricCenterX, lyricY, SMALL_FONT_SIZE, 'normal', 'middle', 'middle', this.config.noteColor, 1, this.config.fontFamily);
@@ -2015,6 +2117,201 @@ private drawNotes(
     }); // End forEach note
 
     return maxX - x; // Return the width of the content drawn
+}
+
+/**
+ * Fork: draws a note's syllables, one per verse, into the measure, and
+ * records where they go: LilyPond centres one under the digit, or sets it
+ * from the digit's left edge (see LyricInfo.align). Their size is LyricText's
+ * `font-size 1`: 2^(1/6) of the digits'. Which row each goes on, and what is
+ * drawn between them, is known only once the lines are (placeLyrics()).
+ */
+private drawSyllables(lyrics: LyricInfo[], digitX: number, digitWidth: number): void {
+    const m = this.measure!;
+    const measured = (text: string, size: number, weight: string) => {
+        const el = drawSVGText(m.g, text, 0, 0, `${size}px`, weight, 'start', 'alphabetic',
+                               this.config.noteColor, 1, this.config.fontFamily);
+        let width = 0;
+        try {
+            width = measureSVGTextWidth(el, text, `${size}px`, weight);
+        } catch (e) {
+            width = 0;   // not rendered
+        }
+        return { el, width };
+    };
+    for (const lyric of lyrics) {
+        const text = lyric.text ? measured(lyric.text, this.lyricFontSize(), 'normal') : null;
+        const stanza = lyric.stanza ? measured(lyric.stanza, this.numberFontSize, 'bold') : null;
+        if (!text && !stanza) continue;
+        const width = text ? text.width : 0;
+        this.sung = true;
+        m.syllables.push({
+            verse: lyric.verse ?? 1, block: m.blocks.length - 1, at: this.blockAt,
+            x: !text || lyric.align === 'left' ? digitX : digitX + (digitWidth - width) / 2,
+            width, el: text && text.el, hyphen: !!lyric.hyphen, stanza,
+        });
+        if (text) {
+            text.el.setAttribute('data-lyric', `${lyric.verse ?? 1}`);
+            text.el.setAttribute('data-lyric-at', `${lyric.start}`);
+        }
+        if (stanza) stanza.el.setAttribute('data-stanza', `${lyric.verse ?? 1}`);
+    }
+}
+
+/** Fork: the size lyrics are set in (LyricText's `font-size 1`). */
+private lyricFontSize(): number {
+    return this.numberFontSize * Math.pow(2, 1 / 6);
+}
+
+/** Fork: while wrapping, records what a block has below its digit, for the lyrics to clear (see placeLyrics()). */
+private recordUnder(
+    block: JianpuBlock, x: number, width: number, lowDots: number, mark: SVGTextElement | null
+): void {
+    const m = this.measure!;
+    const nh = this.config.noteHeight;
+    const lines = block.durationLines ?? 0;
+    let bottom = this.numberFontSize * MIDDLE_TO_BASELINE;
+    if (lines > 0) bottom = nh * UNDERLINE_SPACING_FACTOR * (1.5 + lines) + LINE_STROKE_WIDTH / 2;
+    if (lowDots > 0) {
+        const dot = nh * DOT_SIZE_FACTOR;
+        bottom = Math.max(bottom, nh * OCTAVE_DOT_OFFSET_FACTOR * 0.6 + (lowDots - 1) * dot * 2.8 + dot);
+    }
+    m.under.push({ x0: x, x1: x + width, bottom, at: this.blockAt });
+    if (mark) {
+        const size = nh * DYNAMIC_FONT_SIZE_MULTIPLIER;
+        const half = measureSVGTextWidth(mark, mark.textContent ?? '', `${size}px`) / 2;
+        m.under.push({ x0: x + width / 2 - half, x1: x + width / 2 + half, bottom: nh * DYNAMIC_Y_FACTOR + size,
+                       at: this.blockAt, el: mark });
+    }
+}
+
+/** Fork: whether line `k` has lyrics below it. */
+private sings(k: number): boolean {
+    return !!this.lines[k] && this.lines[k].measures.some((m) => m.syllables.length > 0);
+}
+
+/**
+ * Fork: puts the lyrics below their lines, once every line is justified and
+ * all that hangs from its digits is drawn. As LilyPond does it: one row per
+ * verse with anything on the line (`remove-empty`), the rows 2.8 staff
+ * spaces apart and the first as close under the notes as what is drawn there
+ * lets it be, plus 0.5 (Lyrics' `nonstaff-relatedstaff-spacing` padding);
+ * the same distance all along the line. A hyphen is centred between the two
+ * syllables it joins, repeated every 10 staff spaces over a long gap, and
+ * dropped where there is no room (lily/lyric-hyphen.cc); a line break
+ * between them leaves one at the end of the line and, unless the next line
+ * starts with the second syllable, one before that. Sizes from
+ * scm/define-grobs.scm. Not copied: the PDF sets the last system's lyrics
+ * further down (its `basic-distance` 5.5), an effect of filling the page.
+ */
+private placeLyrics(): void {
+    if (!this.wraps() || !this.lines.some((_, k) => this.sings(k))) return;
+    const ss = this.staffSpace;
+    const baselines: Array<Map<number, number>> = [];
+    const groups: SVGGElement[] = [];
+    const lanes = new Map<number, Array<{ k: number; x0: number; x1: number; hyphen: boolean; first: boolean }>>();
+    this.lines.forEach((line, k) => {
+        line.g.querySelectorAll(':scope > g[data-lyrics]').forEach((g) => g.remove());
+        const rows = new Map<number, number>();
+        baselines.push(rows);
+        if (!this.sings(k)) return;
+        const g = createSVGGroupChild(line.g);
+        g.setAttribute('data-lyrics', `${k}`);
+        groups[k] = g;
+        const onLine = (m: MeasureFrame, x: number, at: number) => m.offset + x + line.shift!(m, at);
+        const under: Array<{ x0: number; x1: number; bottom: number }> = [];
+        const nh = this.config.noteHeight;
+        for (const h of line.hairpins) {
+            under.push({ ...h, bottom: nh * (DYNAMIC_Y_FACTOR
+                + (DYNAMIC_FONT_SIZE_MULTIPLIER + HAIRPIN_HEIGHT_FACTOR) / 2) });
+        }
+        for (const m of line.measures) {
+            for (const u of m.under) {
+                if (u.el && !u.el.parentNode) continue;   // a mark dropped with its open hairpin
+                under.push({ x0: onLine(m, u.x0, u.at), x1: onLine(m, u.x1, u.at), bottom: u.bottom });
+            }
+            for (const bar of m.bars) {
+                const x = onLine(m, bar.x, bar.at ?? bar.x);
+                under.push({ x0: x - LINE_STROKE_WIDTH, x1: x + LINE_STROKE_WIDTH, bottom: nh });   // see barScaleY()
+            }
+            for (const { anchors } of m.beams) {
+                const last = anchors[anchors.length - 1];
+                under.push({ x0: onLine(m, anchors[0].x, anchors[0].at), x1: onLine(m, last.x + last.width, last.at),
+                             bottom: nh * UNDERLINE_SPACING_FACTOR * 2.5 + LINE_STROKE_WIDTH / 2 });
+            }
+        }
+        const placed: Array<{ s: DrawnSyllable; x: number }> = [];
+        line.measures.forEach((m, i) => {
+            for (const s of m.syllables) {
+                const x = onLine(m, s.x, s.at);
+                placed.push({ s, x });
+                if (!s.el) continue;
+                const lane = lanes.get(s.verse) ?? [];
+                lanes.set(s.verse, lane);
+                lane.push({ k, x0: x, x1: x + s.width, hyphen: s.hyphen, first: i === 0 && s.block === 0 });
+            }
+        });
+        const verses = Array.from(new Set(placed.map(({ s }) => s.verse))).sort((a, b) => a - b);
+        let top = 0;
+        for (const { s, x } of placed) {
+            const row = verses.indexOf(s.verse) * VERSE_PITCH * ss;
+            const x0 = s.stanza ? x - STANZA_PADDING * ss - s.stanza.width : x;
+            const hanzi = !!s.el && /[\u3400-\ua6ff]/.test(s.el.textContent ?? '');
+            const ascent = this.lyricFontSize() * (hanzi ? HANZI_ASCENT : LYRIC_ASCENT);
+            // A hyphen after it must not land on a hairpin either.
+            const next = placed.find((o) => o.s.verse === s.verse && !!o.s.el && o.x > x);
+            const dashEnd = s.hyphen ? (next ? next.x : line.end!) : x + s.width;
+            under.forEach((u, n) => {
+                const x1 = n < line.hairpins.length ? dashEnd : x + s.width;
+                if (u.x0 < x1 && u.x1 > x0) top = Math.max(top, u.bottom + 0.5 * ss + ascent - row);
+            });
+        }
+        verses.forEach((verse, n) => rows.set(verse, top + n * VERSE_PITCH * ss));
+        for (const { s, x } of placed) {
+            const y = `${rows.get(s.verse)}`;
+            if (s.el) {
+                s.el.setAttribute('x', `${x}`);
+                s.el.setAttribute('y', y);
+                g.appendChild(s.el);
+            }
+            if (s.stanza) {
+                s.stanza.el.setAttribute('x', `${x - STANZA_PADDING * ss - s.stanza.width}`);
+                s.stanza.el.setAttribute('y', y);
+                g.appendChild(s.stanza.el);
+            }
+        }
+    });
+    const drawHyphens = (k: number, verse: number, x0: number, x1: number, atLineEnd: boolean) => {
+        const y = baselines[k].get(verse);
+        if (y === undefined) return;   // this verse has no row on a line it only passes over
+        const room = x1 - x0;
+        const count = Math.max(1, Math.ceil(room / (10 * ss) - 0.5));
+        const length = room < (0.66 + 2 * 0.07) * ss && !atLineEnd
+            ? Math.max(room - 2 * 0.07 * ss, 0.3 * ss) : 0.66 * ss;
+        const left = room - length - (count - 1) * 10 * ss;
+        if (left < 0 && !atLineEnd) return;
+        for (let n = 0; n < count; n++) {
+            const x = x0 + n * 10 * ss + Math.max(0, left) / 2;
+            const dash = document.createElementNS(SVGNS, 'path');
+            dash.setAttribute('d', `M ${x} ${y - (0.42 + 0.065) * ss} h ${length}`);
+            setStroke(dash, this.config.noteColor, 0.13 * ss);
+            dash.setAttribute('data-lyric-hyphen', `${verse}`);
+            groups[k].appendChild(dash);
+        }
+    };
+    lanes.forEach((lane, verse) => {
+        lane.forEach((a, n) => {
+            const b = lane[n + 1];
+            if (!a.hyphen || !b) return;
+            if (a.k === b.k) {
+                drawHyphens(a.k, verse, a.x1, b.x0, false);
+                return;
+            }
+            drawHyphens(a.k, verse, a.x1, this.lines[a.k].end!, true);
+            for (let j = a.k + 1; j < b.k; j++) drawHyphens(j, verse, this.staffStartX(), this.lines[j].end!, true);
+            if (!b.first) drawHyphens(b.k, verse, this.staffStartX(), b.x0, false);
+        });
+    });
 }
 
 /**
@@ -2175,6 +2472,7 @@ private drawRest(block: JianpuBlock, x: number, blockGroup: SVGGElement): number
         const restText = drawSVGText(blockGroup, restSymbol, currentX, 0, FONT_SIZE, 'normal', 'start', 'middle', this.config.noteColor, 1, this.config.fontFamily);
         restWidth = measureSVGTextWidth(restText, restSymbol, FONT_SIZE);
     }
+    if (this.measure) this.recordUnder(block, x, restWidth, 0, null);   // Fork: a syllable may reach under a rest
     noteEndX = currentX + restWidth;
 
      // --- Duration Underlines ---

@@ -62,6 +62,36 @@ export const SMALL_FONT_SIZE_MULTIPLIER = 0.75;
  *  underlines (which start at noteHeight * 0.5). */
 export const LYRIC_OFFSET_FACTOR = 1.55;
 
+// Fork: lyrics of the wrapped layout, in staff spaces; LilyPond's values (scm/define-grobs.scm,
+// ly/engraver-init.ly) unless said otherwise.
+
+/** Least room between two words of a verse (LyricSpace `minimum-distance`) */
+export const WORD_GAP = 0.45;
+
+/** Least room between two syllables joined by a hyphen (LyricHyphen `minimum-distance`) */
+export const HYPHEN_GAP = 0.1;
+
+/** Baseline to baseline of two verses (`nonstaff-nonstaff-spacing` minimum-distance) */
+export const VERSE_PITCH = 2.8;
+
+/** Between a verse's number and what follows it (StanzaNumber `padding`) */
+export const STANZA_PADDING = 1.0;
+
+/**
+ * Room below a line's lyrics before the next line. jianpu-ly asks for 5 when
+ * a score has lyrics; ours is less, as our lines sit closer together all round.
+ */
+export const LYRIC_LINE_GAP = 3;
+
+/** Height of lyric text above its baseline, in em: its ascenders */
+export const LYRIC_ASCENT = 0.74;
+
+/** The same for a syllable with a Chinese character in it: those fill the em box */
+export const HANZI_ASCENT = 0.88;
+
+/** How far below the middle of a digit's em box (dominant-baseline middle) its baseline is, in em */
+export const MIDDLE_TO_BASELINE = 0.26;
+
 
 export const DURATION_LINE_SCALES = new Map<number, number>([
     [1, 1.78],

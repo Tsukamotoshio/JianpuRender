@@ -25,6 +25,8 @@ export interface Spring {
   ideal: number;
   min: number;
   k: number;
+  /** Held at least this long by the lyrics of the line it is on now (see spaceSyllables); recomputed with the line. */
+  held?: number;
 }
 
 /**
@@ -67,9 +69,102 @@ export function commonShortestOf(measures: number[][]): number {
   return Math.min(0.75, best);
 }
 
-/** How much a spring has grown under force `f` (lily/spring.cc): it never gets shorter than its minimum. */
+/** How long a spring is under force `f` (lily/spring.cc): never shorter than its minimum, or than it is held. */
+function springLength(s: Spring, f: number): number {
+  return Math.max(s.min, s.held ?? 0, s.ideal + f * s.k);
+}
+
+/** How much a spring has grown under force `f` from the length it was drawn at -- unforced, and not held by lyrics. */
 export function springGrowth(s: Spring, f: number): number {
-  return Math.max(s.min, s.ideal + f * s.k) - Math.max(s.min, s.ideal);
+  return springLength(s, f) - Math.max(s.min, s.ideal);
+}
+
+/** A syllable, as the spacing sees it: how far its text reaches on either side of the column its note is on. */
+export interface Syllable {
+  /** The spring that starts at its column, in its measure. */
+  at: number;
+  /** Its part and verse: only syllables of one lane follow each other. */
+  lane: string;
+  left: number;
+  right: number;
+  /** Like `left`, with the verse number before it if it has one: what must stay inside the line's left edge. */
+  reach: number;
+  /** Joined to the next syllable by a hyphen. */
+  hyphen: boolean;
+}
+
+/** A measure on a line, as spaceSyllables takes it. */
+export interface SungMeasure {
+  springs: Spring[];
+  /** The fixed room from the end of its last spring to the next measure's first column: the barline and what follows. */
+  after: number;
+  syllables: Syllable[];
+}
+
+/** Holds `springs` out so that together they are at least `need` long: all under one force, as LilyPond's rods do. */
+function holdApart(springs: Spring[], need: number): void {
+  const total = (f: number) => springs.reduce((sum, s) => sum + springLength(s, f), 0);
+  if (!springs.length || total(0) >= need) return;
+  let lo = 0;
+  let hi = 1;
+  while (total(hi) < need) hi *= 2;
+  for (let i = 0; i < 50; i++) {
+    const mid = (lo + hi) / 2;
+    if (total(mid) < need) lo = mid; else hi = mid;
+  }
+  for (const s of springs) s.held = springLength(s, hi);
+}
+
+/**
+ * Makes room for the lyrics of one line, as LilyPond does: a syllable and
+ * the next one of its verse stay `wordGap` apart, or `hyphenGap` when a
+ * hyphen joins them (LyricSpace and LyricHyphen `minimum-distance`, rods in
+ * lily/lyric-hyphen.cc), however many notes without one lie between and
+ * whether or not a barline does -- a syllable may reach under both. The last
+ * one of each verse stays left of the line's closing barline, the first one
+ * right of the line's left edge (PaperColumn `keep-inside-line`). Sets `held` on
+ * the line's springs, from scratch each time.
+ * @param edge How far left of the line's first column a syllable may reach.
+ * @returns How far the whole line must move right because a syllable of its
+ *     first column reaches further: nothing before that column can stretch.
+ */
+export function spaceSyllables(
+  measures: SungMeasure[], edge: number, wordGap: number, hyphenGap: number
+): number {
+  for (const m of measures) for (const s of m.springs) s.held = undefined;
+  const lanes = new Map<string, Array<{ i: number; syllable: Syllable }>>();
+  measures.forEach((m, i) => {
+    for (const syllable of m.syllables) {
+      const lane = lanes.get(syllable.lane);
+      if (lane) lane.push({ i, syllable }); else lanes.set(syllable.lane, [{ i, syllable }]);
+    }
+  });
+  // The springs, and the fixed room, from one column to a later one (or to the end of a measure).
+  const between = (i: number, at: number, j: number, to: number) => {
+    const springs: Spring[] = [];
+    let fixed = 0;
+    for (let n = i; n <= j; n++) {
+      const all = measures[n].springs;
+      springs.push(...all.slice(n === i ? at : 0, n === j ? to : all.length));
+      if (n < j) fixed += measures[n].after;
+    }
+    return { springs, fixed };
+  };
+  let lead = 0;
+  lanes.forEach((lane) => {
+    const first = lane[0];
+    const before = between(0, 0, first.i, first.syllable.at);
+    if (before.springs.length) holdApart(before.springs, first.syllable.reach - edge - before.fixed);
+    else lead = Math.max(lead, first.syllable.reach - edge);
+    lane.forEach(({ i, syllable }, n) => {
+      const next = lane[n + 1];
+      const j = next ? next.i : measures.length - 1;
+      const { springs, fixed } = between(i, syllable.at, j, next ? next.syllable.at : measures[j].springs.length);
+      const need = syllable.right + (next ? next.syllable.left + (syllable.hyphen ? hyphenGap : wordGap) : 0);
+      holdApart(springs, need - fixed);
+    });
+  });
+  return lead;
 }
 
 /**

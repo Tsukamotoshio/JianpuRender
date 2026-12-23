@@ -221,3 +221,17 @@ test('lyrics_test: unordered lyrics attach correctly and the input array keeps i
   });
   t.end();
 });
+
+test('lyrics_test: each verse is matched to the notes on its own', (t: test.Test) => {
+  const score = new JianpuModel({
+    notes: [note(0, 1, 60), note(1, 1, 62)],
+    lyrics: [lyric(0, 'one'), { start: 0, text: '', verse: 2, stanza: '2.' }, { start: 1, text: 'due', verse: 2 }]
+  }).jianpuBlockMap;
+  const first = getBlock(t, score, 0, 'block at q=0')!.notes[0];
+  const second = getBlock(t, score, 1, 'block at q=1')!.notes[0];
+  t.equal(first.lyric, 'one');
+  t.deepEqual(first.lyrics!.map((l) => [l.verse ?? 1, l.text]), [[1, 'one'], [2, '']], 'the number-only entry too');
+  t.deepEqual(second.lyrics!.map((l) => [l.verse, l.text]), [[2, 'due']], 'verse 2 alone');
+  t.equal(second.lyric, 'due');
+  t.end();
+});

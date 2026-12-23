@@ -117,6 +117,22 @@ export interface LyricInfo {
   start: number;
   /** Lyric text (a syllable or word) */
   text: string;
+  /** Fork: which verse it belongs to, from 1 (the default); each verse is a row of its own. */
+  verse?: number;
+  /** Fork: the word goes on in the verse's next syllable: a hyphen is drawn between the two. */
+  hyphen?: boolean;
+  /**
+   * Fork: 'left' to set the syllable from its note's left edge instead of
+   * centring it under the note -- as LilyPond sets one that is sung on over
+   * more notes than its own, and jianpu-ly every syllable of an `H:` line.
+   */
+  align?: 'left';
+  /**
+   * Fork: the verse's number as printed before it ("2."), on the entry of the
+   * part's first note. That entry may have an empty text: LilyPond prints
+   * the number there even when the note has no syllable.
+   */
+  stanza?: string;
 }
 
 /** Stores the bare minimal information related to a full single Jianpu score */

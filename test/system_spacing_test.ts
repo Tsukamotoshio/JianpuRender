@@ -16,7 +16,8 @@
 
 import * as test from 'tape';
 import {
-  PartBlock, commonShortestOf, durationSpace, lineForce, lineGrowth, measureColumns
+  PartBlock, Spring, SungMeasure, Syllable, commonShortestOf, durationSpace, lineForce, lineGrowth, measureColumns,
+  spaceSyllables, springGrowth
 } from '../src/system_spacing';
 
 const SS = 10;   // one staff space, px
@@ -106,5 +107,56 @@ test('lineForce: the force that grows the line by what it needs', (t: test.Test)
   // The spring held at its minimum (25 > 20) only starts to grow once 20 + f * 8 > 25.
   t.ok(close(lineGrowth([[{ ideal: 20, min: 25, k: 8 }]], 0.5, 0, 0), 0));
   t.ok(close(lineGrowth([[{ ideal: 20, min: 25, k: 8 }]], 1, 0, 0), 3));
+  t.end();
+});
+
+/** Syllables `width` wide centred on their columns (`at`), in verse 1. */
+const syllable = (at: number, width: number, extra: Partial<Syllable> = {}): Syllable =>
+  ({ at, lane: '1', left: width / 2, right: width / 2, reach: width / 2, hyphen: false, ...extra });
+const quarters = (n: number): Spring[] => Array.from({ length: n }, () => ({ ideal: 30, min: 10, k: 10 }));
+const lengthOf = (springs: Spring[]) => springs.reduce((sum, s) => sum + Math.max(s.ideal, s.min) + springGrowth(s, 0), 0);
+const near = (a: number, b: number) => Math.abs(a - b) < 1e-6;
+
+test('spaceSyllables: neighbours keep the word gap, or the smaller one across a hyphen', (t: test.Test) => {
+  const measure = (hyphen: boolean): SungMeasure =>
+    ({ springs: quarters(4), after: 9, syllables: [syllable(0, 40, { hyphen }), syllable(1, 60)] });
+  const words = measure(false);
+  t.equal(spaceSyllables([words], 100, 4.5, 1), 0, 'nothing reaches past the left edge');
+  t.ok(near(lengthOf(words.springs.slice(0, 1)), 20 + 30 + 4.5), 'word gap');
+  t.ok(near(lengthOf(words.springs.slice(1)), 90), 'the rest are left alone');
+  const joined = measure(true);
+  spaceSyllables([joined], 100, 4.5, 1);
+  t.ok(near(lengthOf(joined.springs.slice(0, 1)), 20 + 30 + 1), 'hyphen gap');
+  t.end();
+});
+
+test('spaceSyllables: over notes without one, all the springs between share the stretch', (t: test.Test) => {
+  const m: SungMeasure = { springs: quarters(4), after: 9, syllables: [syllable(0, 100), syllable(2, 60)] };
+  spaceSyllables([m], 100, 5, 1);
+  t.ok(near(lengthOf(m.springs.slice(0, 1)), 42.5) && near(lengthOf(m.springs.slice(1, 2)), 42.5));
+  t.end();
+});
+
+test('spaceSyllables: a syllable reaches under a barline; the last one stops at the line end', (t: test.Test) => {
+  const a: SungMeasure = { springs: quarters(2), after: 9, syllables: [syllable(1, 60)] };
+  const b: SungMeasure = { springs: quarters(1), after: 9, syllables: [syllable(0, 80)] };
+  spaceSyllables([a, b], 100, 5, 1);
+  t.ok(near(lengthOf(a.springs.slice(1)) + 9, 30 + 40 + 5), 'the room after the barline counts');
+  t.ok(near(lengthOf(b.springs), 40), 'half of the last one still fits before the closing barline');
+  // Without b, a's syllable ends the line; what b had asked for is gone.
+  spaceSyllables([a], 100, 5, 1);
+  t.ok(near(lengthOf(a.springs), 60), 'recomputed from scratch');
+  t.end();
+});
+
+test('spaceSyllables: verses and parts do not push each other; the line edge pushes the first', (t: test.Test) => {
+  const m: SungMeasure = { springs: quarters(2), after: 9,
+                           syllables: [syllable(0, 50), syllable(1, 50, { lane: '2' })] };
+  t.equal(spaceSyllables([m], 25, 5, 1), 0);
+  t.ok(near(lengthOf(m.springs), 60), 'different lanes');
+  t.equal(spaceSyllables([m], 20, 5, 1), 5, 'the first column cannot stretch: the line moves');
+  const late: SungMeasure = { springs: quarters(3), after: 9, syllables: [syllable(1, 100)] };
+  t.equal(spaceSyllables([late], 10, 5, 1), 0, 'a later one stretches what is before it');
+  t.ok(near(lengthOf(late.springs.slice(0, 1)), 40));
   t.end();
 });

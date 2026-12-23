@@ -136,10 +136,10 @@ import {
     private infoToBlocks(sortedLyrics: LyricInfo[] = []): void {
       const rawBlocks = new Map<number, JianpuBlock>();
       let lastNoteEndTime = 0;
-      // Advancing cursor into sortedLyrics: notes are visited in ascending
+      // Advancing cursor into each verse's lyrics: notes are visited in ascending
       // start order, so each lyric only needs to be considered once (O(n+m)
       // instead of a full scan per note).
-      const lyricCursor = { index: 0 };
+      const verses = this.lyricVerses(sortedLyrics);
   
       this.jianpuInfo.notes.forEach(note => {
           const noteStart = note.start;
@@ -155,10 +155,7 @@ import {
   
           const keySignatureKey = this.measuresInfo.keySignatureAtQ(noteStart);
           const jianpuNote = this.createJianpuNote(note, keySignatureKey);
-          const lyric = this.nextLyricForNote(note, sortedLyrics, lyricCursor);
-          if (lyric) {
-              jianpuNote.lyric = lyric.text;
-          }
+          this.attachLyrics(jianpuNote, note, verses);
   
           let block = rawBlocks.get(noteStart);
           if (!block) {
@@ -239,7 +236,7 @@ import {
      * still filled with rests by the upstream rules.
      */
     private slotsToBlocks(slots: SlotInfo[], sortedLyrics: LyricInfo[]): void {
-      const lyricCursor = { index: 0 };
+      const verses = this.lyricVerses(sortedLyrics);
       const noteAt = new Map<string, NoteInfo>();
       this.jianpuInfo.notes.forEach(n => noteAt.set(n.start.toFixed(6), n));
 
@@ -337,10 +334,7 @@ import {
           const headLength = slot.duration - slot.dashes;
           const note = this.createJianpuNote({ ...info, length: headLength },
                                              this.measuresInfo.keySignatureAtQ(slot.start));
-          const lyric = this.nextLyricForNote(info, sortedLyrics, lyricCursor);
-          if (lyric) {
-              note.lyric = lyric.text;
-          }
+          this.attachLyrics(note, info, verses);
           addBlock(slot.start, headLength, note, slot.lines, slot.dots, false);
           for (let k = 0; k < slot.dashes; k++) {
               const start = slot.start + headLength + k;
@@ -384,6 +378,30 @@ import {
       });
     }
   
+    /** Fork: the lyrics split by verse, in verse order, each with its own advancing cursor. */
+    private lyricVerses(sortedLyrics: LyricInfo[]): Array<{ lyrics: LyricInfo[]; cursor: { index: number } }> {
+        const verses = new Map<number, LyricInfo[]>();
+        for (const lyric of sortedLyrics) {
+            const verse = lyric.verse ?? 1;
+            const list = verses.get(verse);
+            if (list) list.push(lyric); else verses.set(verse, [lyric]);
+        }
+        return Array.from(verses.keys()).sort((a, b) => a - b)
+            .map((verse) => ({ lyrics: verses.get(verse)!, cursor: { index: 0 } }));
+    }
+
+    /** Fork: gives `target` each verse's syllable for the note, if it has one (see nextLyricForNote). */
+    private attachLyrics(
+        target: JianpuNote, note: NoteInfo, verses: Array<{ lyrics: LyricInfo[]; cursor: { index: number } }>
+    ): void {
+        for (const { lyrics, cursor } of verses) {
+            const lyric = this.nextLyricForNote(note, lyrics, cursor);
+            if (!lyric) continue;
+            (target.lyrics = target.lyrics ?? []).push(lyric);
+            if (target.lyric === undefined && lyric.text) target.lyric = lyric.text;
+        }
+    }
+
     /**
      * Finds the first lyric whose start falls within the note's sounding
      * interval `[note.start, note.start + note.length)` (1e-6 tolerance on

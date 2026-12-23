@@ -20,6 +20,7 @@ import {
 } from './model_constants';
 
 import {
+  LyricInfo,
   NoteInfo
 } from './jianpu_info';
 
@@ -56,6 +57,8 @@ export interface JianpuNote extends NoteInfo {
   writtenTieTo?: JianpuNote;
   /** Lyric syllable attached to this note (undefined when the note carries no lyric) */
   lyric?: string;
+  /** Fork: every verse's syllable on this note, by verse (`lyric` is the first one's text). */
+  lyrics?: LyricInfo[];
 
 }
 
@@ -80,7 +83,7 @@ export function splitJianpuNote(jianpuNote: JianpuNote, quarters: number): Jianp
   const remainLength = originalEnd - quarters;
   jianpuNote.length = quarters - jianpuNote.start; // Modify original note
 
-  // Note: the new object literal deliberately does NOT copy `lyric` (nor
+  // Note: the new object literal deliberately does NOT copy `lyric`/`lyrics` (nor
   // `accidental`), so a lyric attached before the split stays on the first
   // (earlier-starting) part and is never repeated on the continuation part.
   const splitted: JianpuNote = {
