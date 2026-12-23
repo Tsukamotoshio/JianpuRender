@@ -2133,7 +2133,7 @@ private drawSyllables(lyrics: LyricInfo[], digitX: number, digitWidth: number): 
                                this.config.noteColor, 1, this.config.fontFamily);
         let width = 0;
         try {
-            width = measureSVGTextWidth(el, text, `${size}px`, weight);
+            width = measureSVGTextWidth(el, text, `${size}px`, weight, true);
         } catch (e) {
             width = 0;   // not rendered
         }

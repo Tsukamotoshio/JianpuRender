@@ -114,20 +114,23 @@
   * @param text Its text content
   * @param fontSize Its font-size attribute
   * @param fontWeight Its font-weight attribute
+  * @param advance Return the advance width: `getBBox()` also takes in what a
+  *   glyph draws outside it (the hook of an "f") and, at small sizes, rounds
+  *   that up to whole pixels, so text centred by it sits off centre
   * @returns The text width in user units
   */
  export function measureSVGTextWidth(
-   e: SVGTextElement, text: string, fontSize: string, fontWeight = 'normal'
+   e: SVGTextElement, text: string, fontSize: string, fontWeight = 'normal', advance = false
  ): number {
    // The family comes off the element itself: since fontFamily became
    // configurable (upstream 1.2.4), two renderers on one page can draw the
    // same digit in different fonts, and a key without it would hand one
    // the other's width.
    const family = e.getAttribute('font-family') ?? '';
-   const key = `${family}|${fontWeight}|${fontSize}|${text}`;
+   const key = `${advance}|${family}|${fontWeight}|${fontSize}|${text}`;
    const cached = textWidthCache.get(key);
    if (cached !== undefined) return cached;
-   const width = e.getBBox().width;
+   const width = advance ? e.getComputedTextLength() : e.getBBox().width;
    if (width > 0) textWidthCache.set(key, width);
    return width;
  }
