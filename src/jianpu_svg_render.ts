@@ -16,6 +16,9 @@
  */
 
 import {
+  COMPOSER_Y, PAGE_GAP, PAGE_HEIGHT, PAGE_MARGIN, PAGE_NUMBER_Y, STAFF_PITCH, SystemBox, TITLE_Y, firstStaffY, paginate,
+} from './paper';
+import {
   LINE_STROKE_WIDTH, COMPACT_SPACING_FACTOR, UNDERLINE_SPACING_FACTOR,
   OCTAVE_DOT_OFFSET_FACTOR, DOT_SIZE_FACTOR, AUGMENTATION_DASH_FACTOR,
   FONT_SIZE_MULTIPLIER, SMALL_FONT_SIZE_MULTIPLIER, DURATION_LINE_SCALES,
@@ -127,6 +130,14 @@ export interface JianpuSVGRenderConfig {
    * in the page margin, comes on top. Overrides lineWidth.
    */
   staffLength?: number;
+  /**
+   * Fork: with staffLength, lay the lines out on A4 pages, as LilyPond does
+   * with its default margins (see paper.ts), and draw the sheets: the layout
+   * is a page wide, and pageStarts says where each page begins. Made for
+   * parts that lie on one another or a single one; parts alignSystem() cannot
+   * line up get sheets of their own.
+   */
+  paper?: boolean;
   /**
    * Fork: with lineWidth, draw the measures but leave them off the lines:
    * alignSystem() then lays out this renderer together with the other parts
@@ -294,6 +305,9 @@ export class JianpuSVGRender {
   private signaturesG: SVGGElement;  // Group for key/time signatures *within* the scrollable area
   private overlaySVG: SVGSVGElement; // Fixed overlay SVG for current signatures
   private overlayG: SVGGElement;     // Group within overlaySVG
+  private sheetsG: SVGGElement | null = null;   // Fork: the sheets of paper, below everything else (config.paper)
+  private sheetsHeight = 0;          // Fork: how far down they reach
+  private linePages: number[] = [];  // Fork: the page each line is on (config.paper)
   private headerG: SVGGElement;      // Fork: title block at the top of mainSVG, above mainG
   private headerHeight = 0;          // Fork: height the title block takes; everything else sits below it
   private topRoom = 0;               // Fork: extra room above the first line, for its volta bracket
@@ -423,6 +437,7 @@ export class JianpuSVGRender {
       onNoteClick: config.onNoteClick, // 可选回调，无默认值
       lineWidth: config.lineWidth ?? 0,
       staffLength: config.staffLength ?? 0,
+      paper: !!config.paper && (config.staffLength ?? 0) > 0,
       layoutLater: config.layoutLater ?? false,
     };
 
@@ -484,6 +499,7 @@ export class JianpuSVGRender {
     this.topRoom = 0;
     this.overlayX = 0;
     this.overlayY = null;
+    this.linePages = [];
     this.div.style.position = 'relative'; // Needed for overlay positioning
     this.div.style.overflow = 'hidden'; // Hide internal scrollbars if parentElement scrolls
 
@@ -509,6 +525,7 @@ export class JianpuSVGRender {
     this.mainSVG = document.createElementNS(SVGNS, 'svg');
     this.mainSVG.style.display = 'block'; // Prevent extra space below SVG
     this.parentElement.appendChild(this.mainSVG);
+    this.sheetsG = this.config.paper ? createSVGGroupChild(this.mainSVG, 'sheets') : null;
     this.headerG = createSVGGroupChild(this.mainSVG, 'header'); // Fork: outside mainG's offset
     this.mainG = createSVGGroupChild(this.mainSVG, 'main-content');
 
@@ -540,6 +557,7 @@ export class JianpuSVGRender {
     this.currentTempoQpm = this.jianpuModel.measuresInfo.tempoAtQ(0);
     if (this.config.staffLength > 0) {
       this.staffSpace = this.numberFontSize * 5 / 11;
+      if (this.config.paper) this.overlayX = PAGE_MARGIN * this.staffSpace;
       this.setLineWidth(this.barNumberGutter());
     }
     this.drawHeader();
@@ -603,6 +621,10 @@ export class JianpuSVGRender {
     this.headerHeight = 0;
     this.headerMinWidth = 0;
     const header = this.jianpuInfo.header;
+    if (this.config.paper) {
+      this.drawPaperHeader();
+      return;
+    }
     if (!header || !header.title) return;
     const visible = this.wraps() ? this.config.lineWidth
       : (this.parentElement.clientWidth || this.div.clientWidth || 600);
@@ -633,6 +655,30 @@ export class JianpuSVGRender {
     this.headerMinWidth = visible;
   }
 
+  /**
+   * Fork: the title block on paper: drawHeader()'s texts where LilyPond puts
+   * them on the sheet. headerHeight is what brings the first line of music to
+   * its place (see firstStaffY(), musicTop()).
+   */
+  private drawPaperHeader(): void {
+    const ss = this.staffSpace;
+    const header = this.jianpuInfo.header;
+    const text = (what: string, content: string, x: number, y: number, size: number, anchor: 'middle' | 'end') => {
+      const el = drawSVGText(this.headerG, content, x * ss, y * ss, `${size}px`, 'normal', anchor, 'alphabetic',
+        this.config.noteColor, 1, this.config.fontFamily);
+      el.setAttribute('data-header', what);
+      const w = measureSVGTextWidth(el, content, `${size}px`);
+      const room = this.config.staffLength * ss;
+      if (w > room) el.setAttribute('font-size', `${size * room / w}px`);
+    };
+    const title = header?.title;
+    const composer = title ? header?.composer : undefined;   // see drawHeader()
+    const right = PAGE_MARGIN + this.config.staffLength;
+    if (title) text('title', title, (PAGE_MARGIN + right) / 2, TITLE_Y, this.numberFontSize * Math.pow(2, 3 / 6), 'middle');
+    if (composer) text('composer', composer, right, COMPOSER_Y, this.numberFontSize * Math.pow(2, 1 / 6), 'end');
+    this.headerHeight = firstStaffY(!!title, !!composer, this.drawsTempo()) * ss - this.musicTop();
+  }
+
   /** Fork: where the first line of music sits, below the title block and the signatures. */
   private musicTop(): number {
     // 增加yBaseline的值，使乐谱内容下移
@@ -648,14 +694,24 @@ export class JianpuSVGRender {
     if (this.config.staffLength > 0) this.config.lineWidth = start + (this.config.staffLength - 2) * this.staffSpace;
   }
 
-  /** Fork: how wide the score is laid out, in pixels (see lineWidth and staffLength); 0 when it is not wrapped. */
+  /**
+   * Fork: how wide the score is laid out, in pixels (see lineWidth and
+   * staffLength), on paper the sheet's width; 0 when it is not wrapped.
+   */
   public get layoutWidth(): number {
-    return this.wraps() ? this.config.lineWidth : 0;
+    if (!this.wraps()) return 0;
+    return this.config.lineWidth + (this.config.paper ? PAGE_MARGIN * this.staffSpace : 0);
   }
 
   /** Fork: the 0-based measures of the text that begin a line after the first; empty when all is on one. */
   public get lineStarts(): number[] {
     return this.lines.slice(1).filter((line) => line.measures.length > 0).map((line) => line.measures[0].number - 1);
+  }
+
+  /** Fork: with `paper`, the 0-based measures of the text that begin a page after the first. */
+  public get pageStarts(): number[] {
+    return this.lines.filter((line, k) => k > 0 && line.measures.length > 0 && this.linePages[k] !== this.linePages[k - 1])
+      .map((line) => line.measures[0].number - 1);
   }
 
   /** Fork: whether this pass wraps the score into lines (see config.lineWidth). */
@@ -1316,6 +1372,72 @@ export class JianpuSVGRender {
   }
 
   /**
+   * Fork: stackSystem() on paper: where line k of part p goes, in SVG y, by
+   * the rules of paper.ts. Also draws the sheets, in the first part's SVG --
+   * the one that lies under the others.
+   */
+  private static placeOnSheets(parts: JianpuSVGRender[], boxes: Array<Array<{ top: number; bottom: number }>>,
+                               signatureTop: number[]): number[][] {
+    const top = parts[0];
+    const ss = top.staffSpace;
+    const systems: SystemBox[] = [];
+    const offsets: number[][] = [];   // of each part's staff in system k, from the first one's; staff spaces
+    for (let k = 0; k < Math.max(...parts.map((r) => r.lines.length)); k++) {
+      const system: SystemBox = { top: 0, bottom: 0, span: 0, lyrics: false, sung: false };
+      let above: { y: number; bottom: number; sung: boolean } | null = null;
+      offsets[k] = parts.map((r, p) => {
+        const box = boxes[p][k];
+        if (!box) return 0;
+        const inkTop = Math.min(box.top, k === 0 && p > 0 ? signatureTop[p] : 0) / ss;
+        const y: number = above
+          ? above.y + Math.max(STAFF_PITCH, above.bottom - inkTop + (above.sung ? 1.5 : 1)) : 0;
+        above = { y, bottom: box.bottom / ss, sung: r.sings(k) };
+        system.top = Math.min(system.top, y + inkTop);
+        system.bottom = Math.max(system.bottom, y + box.bottom / ss);
+        system.span = y;
+        system.lyrics = system.lyrics || r.sung;
+        system.sung = above.sung;
+        return y;
+      });
+      systems.push(system);
+    }
+    const placed = paginate(systems, top.musicTop() / ss);
+    const pages = placed.length ? placed[placed.length - 1].page + 1 : 1;
+    for (const r of parts) r.linePages = placed.map((s) => s.page);
+    top.drawSheets(pages);
+    const height = (pages * (PAGE_HEIGHT + PAGE_GAP) - PAGE_GAP) * ss;
+    for (const r of parts) r.sheetsHeight = height;
+    return parts.map((_r, p) => placed.map((s, k) => (s.page * (PAGE_HEIGHT + PAGE_GAP) + s.y + offsets[k][p]) * ss));
+  }
+
+  /** Fork: the sheets of paper and, from the second on, their page numbers: outer corner, as LilyPond's. */
+  private drawSheets(count: number): void {
+    const ss = this.staffSpace;
+    const sheets = this.sheetsG;
+    if (!sheets) return;
+    sheets.replaceChildren();
+    for (let page = 0; page < count; page++) {
+      const y = page * (PAGE_HEIGHT + PAGE_GAP) * ss;
+      const sheet = document.createElementNS(SVGNS, 'rect');
+      sheet.setAttribute('x', '0.5');
+      sheet.setAttribute('y', `${y + 0.5}`);
+      sheet.setAttribute('width', `${this.layoutWidth - 1}`);
+      sheet.setAttribute('height', `${PAGE_HEIGHT * ss - 1}`);
+      sheet.setAttribute('class', 'jp-sheet');
+      sheet.setAttribute('fill', 'none');
+      sheet.setAttribute('stroke', this.config.noteColor);
+      sheet.setAttribute('stroke-opacity', '0.25');
+      sheets.appendChild(sheet);
+      if (page === 0) continue;
+      const left = page % 2 === 1;
+      const number = drawSVGText(sheets, String(page + 1), left ? PAGE_MARGIN * ss : this.config.lineWidth,
+        y + PAGE_NUMBER_Y * ss, `${this.numberFontSize}px`, 'normal', left ? 'start' : 'end', 'alphabetic',
+        this.config.noteColor, 1, this.config.fontFamily);
+      number.setAttribute('data-page-number', String(page + 1));
+    }
+  }
+
+  /**
    * Fork: stacks the lines of the parts alignSystem() laid out, system by
    * system: in system k line k of each part, in order. As in LilyPond's PDF
    * (jianpu-ly's staves), the staves of a system sit closer together than
@@ -1362,6 +1484,7 @@ export class JianpuSVGRender {
     const lineCount = Math.max(...parts.map((r) => r.lines.length));
     const at: number[][] = parts.map(() => []);   // where line k of part p sits, in SVG y
     parts.forEach((r) => { r.musicBottom = null; });
+    const sheets = parts[0].config.paper ? JianpuSVGRender.placeOnSheets(parts, boxes, signatureTop) : null;
     let previous: { y: number; bottom: number; gap: number } | null = null;
     for (let k = 0; k < lineCount; k++) {
       parts.forEach((r, p) => {
@@ -1370,7 +1493,7 @@ export class JianpuSVGRender {
         let y = r.musicTop();
         if (previous) {
           const top = k === 0 ? Math.min(box.top, signatureTop[p]) : box.top;
-          y = Math.max(previous.y + (p === 0 ? between : within), previous.y + previous.bottom - top + previous.gap);
+          y = sheets ? sheets[p][k] : Math.max(previous.y + (p === 0 ? between : within), previous.y + previous.bottom - top + previous.gap);
         }
         at[p][k] = y;
         r.lines[k].g.setAttribute('transform', `translate(0, ${y - r.musicTop()})`);
@@ -1480,6 +1603,7 @@ export class JianpuSVGRender {
    * which holds the first note's accidental.
    */
   private barNumberGutter(): number {
+    if (this.config.paper) return (PAGE_MARGIN + 2) * this.staffSpace;   // it hangs in the sheet's margin
     let last = 1;
     this.jianpuModel.jianpuBlockMap.forEach((b) => { last = Math.max(last, Math.floor(b.measureNumber + 1e-6)); });
     const widest = String(printedBarNumber(last, !!this.jianpuInfo.anacrusis));
@@ -1799,13 +1923,14 @@ export class JianpuSVGRender {
         if (wrap) {
             if (!stacked) {
                 this.placeLyrics();
-                this.stackLines();
+                if (this.config.paper) JianpuSVGRender.stackSystem([this]);
+                else this.stackLines();
             }
             // As wide as the lines are meant to be; wider only for a measure that
             // could not fit on a line of its own. A line ends at its last barline --
             // the room after it belongs to the next measure, which is on the next line.
             contentWidth = this.lines.reduce(
-                (w, line) => Math.max(w, (line.end ?? line.x) + LINE_STROKE_WIDTH), this.config.lineWidth);
+                (w, line) => Math.max(w, (line.end ?? line.x) + LINE_STROKE_WIDTH), this.layoutWidth);
         }
 
         // Track vertical bounds once for the whole music group, rather than
@@ -1834,7 +1959,9 @@ export class JianpuSVGRender {
         }
 
         // Update overall layout based on new content bounds
-        if (wrap) {
+        if (this.config.paper) {
+            this.height = this.sheetsHeight;
+        } else if (wrap) {
             // Fork: down to the bottom of the last line, from where the first one sits.
             this.height = Math.max(this.height, this.musicTop() + (this.musicBottom ?? this.config.noteHeight * 1.5)
                 + this.config.noteHeight * 0.5);
