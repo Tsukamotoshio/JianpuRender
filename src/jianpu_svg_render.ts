@@ -653,6 +653,11 @@ export class JianpuSVGRender {
     return this.wraps() ? this.config.lineWidth : 0;
   }
 
+  /** Fork: the 0-based measures of the text that begin a line after the first; empty when all is on one. */
+  public get lineStarts(): number[] {
+    return this.lines.slice(1).filter((line) => line.measures.length > 0).map((line) => line.measures[0].number - 1);
+  }
+
   /** Fork: whether this pass wraps the score into lines (see config.lineWidth). */
   private wraps(): boolean {
     return this.config.lineWidth > 0 && this.config.pixelsPerTimeStep <= 0;
