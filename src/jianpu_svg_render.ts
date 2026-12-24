@@ -741,6 +741,39 @@ export class JianpuSVGRender {
       .map((line) => line.measures[0].number - 1);
   }
 
+  /**
+   * Fork: with `paper`, the pages as drawings of their own, each A4 in its
+   * width and height, for printing: of one renderer, or of the parts that
+   * alignSystem() laid out as one system. A page holds only what is on it, so
+   * the text of the PDF made from it is the text one sees. A line too long
+   * for the paper makes its pages smaller instead of being cut off.
+   */
+  public static printPages(parts: JianpuSVGRender[]): SVGSVGElement[] {
+    const live = parts.filter((r) => !r.destroyed && r.config.paper && r.linePages.length > 0);
+    if (!live.length) return [];
+    const ss = live[0].staffSpace;
+    const width = Math.max(...live.map((r) => Math.max(r.width, r.layoutWidth)));
+    const count = Math.max(...live.map((r) => r.linePages[r.linePages.length - 1])) + 1;
+    return Array.from({ length: count }, (_, page) => {
+      const svg = document.createElementNS(SVGNS, 'svg');
+      svg.setAttribute('width', '210mm');
+      svg.setAttribute('height', '297mm');
+      svg.setAttribute('viewBox', `0 ${page * (PAGE_HEIGHT + PAGE_GAP) * ss} ${width} ${PAGE_HEIGHT * ss}`);
+      svg.setAttribute('preserveAspectRatio', 'xMidYMin meet');
+      for (const r of live) {
+        if (page === 0) svg.appendChild(r.headerG.cloneNode(true));
+        r.sheetsG?.querySelectorAll(`[data-page-number="${page + 1}"]`).forEach((el) => svg.appendChild(el.cloneNode(true)));
+        const main = r.mainG.cloneNode(false) as SVGGElement;
+        for (const el of Array.from(r.musicG.children)) {
+          const line = el.getAttribute('data-line') ?? el.getAttribute('data-system-start');
+          if (line !== null && r.linePages[Number(line)] === page) main.appendChild(el.cloneNode(true));
+        }
+        svg.appendChild(main);
+      }
+      return svg;
+    });
+  }
+
   /** Fork: whether this pass wraps the score into lines (see config.lineWidth). */
   private wraps(): boolean {
     return this.config.lineWidth > 0 && this.config.pixelsPerTimeStep <= 0;
