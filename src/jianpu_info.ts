@@ -185,6 +185,23 @@ export interface JianpuInfo {
    * printed as if the score said so.
    */
   header?: { title?: string; composer?: string; tempo?: number };
+  /** Repeat barlines and volta brackets (SumisoraOMR fork addition); drawn when wrapping. */
+  repeats?: RepeatMarks;
+}
+
+/**
+ * What a score's repeats print (SumisoraOMR fork addition), by 0-based
+ * measure of the text, as `SlotInfo.ref` counts them.
+ */
+export interface RepeatMarks {
+  /** Measures that open with `|:` */
+  starts?: number[];
+  /** Measures that close with `:|` */
+  ends?: number[];
+  /** Measures a repeat cuts off before their bar is full: no barline of their own, and not counted as a bar */
+  joined?: number[];
+  /** Brackets over the endings, from measure `first` to `last`, `label` as printed ("1.") */
+  voltas?: { label: string; first: number; last: number }[];
 }
 
 /**

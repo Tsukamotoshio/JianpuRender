@@ -26,6 +26,7 @@ import {
   MIDDLE_TO_BASELINE
 } from './render_constants';
 
+import { BarShape, RepeatBar, RepeatIndex, barShape } from './repeats';
 import {
   SVGNS, drawSVGPath, drawSVGText, createSVGGroupChild, setBlinkAnimation,
   setStroke, highlightElement, resetElementHighlight, measureSVGTextWidth, shapeBox
@@ -158,6 +159,13 @@ interface MeasureFrame {
   beams: Array<{ group: BeamGroup; anchors: Array<{ x: number; width: number; at: number }> }>;
   /** x of its closing barline (the score's final barline for the last measure). */
   closingBarX?: number;
+  /** Left edge and width of what closes it: an ordinary barline, or a repeat's (see drawRepeats()). */
+  closeLeft: number;
+  closeWidth: number;
+  /** Its ordinary closing barline, when it has one. */
+  closingBar?: SVGPathElement;
+  /** What a first note's accidental needs beyond the usual room after a barline. */
+  clear: number;
   /** Its lyrics, placed once every line is settled (see placeLyrics()). */
   syllables: DrawnSyllable[];
   /** What is drawn below its digits, for the lyrics to clear: moves with the block that starts at `at`. */
@@ -281,6 +289,8 @@ export class JianpuSVGRender {
   private overlayG: SVGGElement;     // Group within overlaySVG
   private headerG: SVGGElement;      // Fork: title block at the top of mainSVG, above mainG
   private headerHeight = 0;          // Fork: height the title block takes; everything else sits below it
+  private topRoom = 0;               // Fork: extra room above the first line, for its volta bracket
+  private repeats = new RepeatIndex();   // Fork: the score's repeats (see drawRepeats())
   private musicBottom: number | null = null;   // Fork: lowest point drawn, for wrapping (see reachDown); null: nothing
   private headerMinWidth = 0;        // Fork: the title block's width, so a short score still holds it
   private leftMargin = 0;            // Fork: room before the first note for its accidental
@@ -463,6 +473,7 @@ export class JianpuSVGRender {
     this.unplaced = [];
     this.barNumbers = true;
     this.sung = false;
+    this.topRoom = 0;
     this.overlayX = 0;
     this.overlayY = null;
     this.div.style.position = 'relative'; // Needed for overlay positioning
@@ -617,7 +628,7 @@ export class JianpuSVGRender {
     // over a long first note rose into it -- ties peak ~1.6 noteHeights above
     // the digits' centre line, the signatures' lower edge reached ~0.4 below theirs.
     const verticalPadding = this.config.noteHeight * 2.2;
-    return this.headerHeight + this.yBaseline + verticalPadding;
+    return this.headerHeight + this.yBaseline + verticalPadding + this.topRoom;
   }
 
   /** Fork: whether this pass wraps the score into lines (see config.lineWidth). */
@@ -739,6 +750,142 @@ export class JianpuSVGRender {
     }
   }
 
+  /** Fork: how much more than the usual 0.9 staff spaces a barline must keep before `block`, for its accidental. */
+  private clearance(block: JianpuBlock): number {
+    return Math.max(0, this.overhang(block) - this.staffSpace * 0.15);
+  }
+
+  /**
+   * Fork: closes measure `m` at x = `left`, where the last note's room ends.
+   * An ordinary barline is drawn now; for a repeat only the room is kept, as
+   * what is printed there depends on whether the line breaks here (see
+   * drawRepeats()). Returns the room it takes in mid-line, up to where the next
+   * note stands: none where a repeat cuts a bar without a barline.
+   */
+  private closeMeasure(m: MeasureFrame, left: number): number {
+    const measure = m.number - 1;
+    const end = this.repeats.endsAt(measure);
+    m.closeLeft = left;
+    m.closeWidth = end ? barShape('end', this.staffSpace, LINE_STROKE_WIDTH).width : LINE_STROKE_WIDTH;
+    const x = left + m.closeWidth - LINE_STROKE_WIDTH / 2;
+    if (end || this.repeats.joinsNext(measure)) m.closingBarX = x;
+    else {
+      m.closingBar = this.drawBarLine(m.g, x);
+      this.recordBar(m.closingBar, x, true);
+    }
+    const mid = this.repeats.between(measure);
+    if (!mid && this.repeats.joinsNext(measure)) return 0;
+    return (mid ? barShape(mid, this.staffSpace, LINE_STROKE_WIDTH).width : m.closeWidth) + this.staffSpace * 0.9;
+  }
+
+  /** Fork: how far the first note of a line that starts with `m` moves right for a `|:` before it. */
+  private openingLead(m: MeasureFrame | undefined): number {
+    if (!m || !this.repeats.startsAt(m.number - 1)) return 0;
+    const width = barShape('start', this.staffSpace, LINE_STROKE_WIDTH).width;
+    return Math.max(0, width + this.staffSpace * 0.9 + m.clear - 2 * this.staffSpace);
+  }
+
+  /** Fork: a repeat barline with its left edge at `left`, in `container`. */
+  private drawRepeatBar(container: SVGGElement, bar: RepeatBar, left: number): BarShape {
+    const shape = barShape(bar, this.staffSpace, LINE_STROKE_WIDTH);
+    const g = createSVGGroupChild(container);
+    g.setAttribute('data-repeat', bar);
+    for (const piece of shape.pieces) {
+      if (piece.kind === 'line') {
+        setStroke(this.drawBarLine(g, left + piece.x), this.config.noteColor, piece.width);
+        continue;
+      }
+      for (const side of [-1, 1]) {
+        const dot = document.createElementNS(SVGNS, 'circle');
+        dot.setAttribute('cx', `${left + piece.x}`);
+        dot.setAttribute('cy', `${side * this.staffSpace / 2}`);
+        dot.setAttribute('r', `${piece.width / 2}`);
+        dot.setAttribute('fill', this.config.noteColor);
+        g.appendChild(dot);
+      }
+    }
+    return shape;
+  }
+
+  /**
+   * Fork: the repeat barlines and volta brackets of line `k`, once it is
+   * justified. As LilyPond prints them: a repeat that starts where the line
+   * breaks leaves an ordinary barline at the end of the line, and its `|:`
+   * opens the next one. A bracket runs from the barline before its first
+   * measure to the one after its last, 5.08 staff spaces above the digits or
+   * higher if what it spans reaches up there; it is hooked down on the right
+   * only at a `:|` or the end of the score, and where a line break cuts it
+   * the pieces run to the line's ends unhooked.
+   */
+  private drawRepeats(k: number): void {
+    const line = this.lines[k];
+    const count = line.measures.length;
+    const measureOf = (i: number) => line.measures[i].number - 1;
+    // Where a bracket over measure i starts and ends, in line coordinates.
+    const opens: number[] = [];
+    const closes: number[] = [];
+    line.measures.forEach((m, i) => {
+      if (i === 0) {
+        const left = this.staffStartX();
+        const starts = this.repeats.startsAt(measureOf(0));
+        opens.push(left + (starts ? this.drawRepeatBar(m.g, 'start', left - m.offset).openAt : 0));
+      }
+      const atEnd = i === count - 1;
+      const bar = atEnd ? (this.repeats.endsAt(measureOf(i)) ? 'end' : null) : this.repeats.between(measureOf(i));
+      const left = m.closeLeft + line.shift!(m, m.closingBarX ?? m.closeLeft);
+      if (bar) {
+        if (m.closingBar) m.closingBar.remove();
+        const shape = this.drawRepeatBar(m.g, bar, left);
+        closes.push(m.offset + left + shape.closeAt);
+        opens.push(m.offset + left + shape.openAt);
+      } else {
+        // With no barline to meet, a bracket stands clear of the note that follows.
+        const at = m.offset + left + (this.repeats.joinsNext(measureOf(i)) ? -0.78 * this.staffSpace : LINE_STROKE_WIDTH / 2);
+        closes.push(at);
+        opens.push(at);
+      }
+      if (atEnd) closes[i] = line.end!;
+    });
+    const ss = this.staffSpace;
+    for (const volta of this.repeats.voltas) {
+      const spanned = line.measures.map((_, i) => i).filter((i) => volta.first <= measureOf(i) && measureOf(i) <= volta.last);
+      if (!spanned.length) continue;
+      const from = spanned[0];
+      const to = spanned[spanned.length - 1];
+      const first = measureOf(from) === volta.first;
+      const last = measureOf(to) === volta.last;
+      const hook = last && (this.repeats.endsAt(volta.last) || this.jianpuModel.isLastMeasureAtQ(this.endOf(line.measures[to])));
+      let y = -5.08 * ss;
+      for (const i of spanned) {
+        try {
+          y = Math.min(y, line.measures[i].g.getBBox().y - 2.3 * ss);   // its hooks, 2 long, clear of the notes
+        } catch (e) {
+          break;   // not rendered
+        }
+      }
+      const g = createSVGGroupChild(line.g);
+      g.setAttribute('data-volta', volta.label);
+      const bracket = document.createElementNS(SVGNS, 'path');
+      bracket.setAttribute('d', `M ${opens[from]} ${y + (first ? 2 * ss : 0)} V ${y} H ${closes[to]}`
+        + (hook ? ` V ${y + 2 * ss}` : ''));
+      setStroke(bracket, this.config.noteColor, LINE_STROKE_WIDTH);
+      bracket.setAttribute('fill', 'none');
+      g.appendChild(bracket);
+      if (first) {
+        drawSVGText(g, volta.label, opens[from] + 0.92 * ss, y + 1.78 * ss, `${1.75 * ss}px`, 'bold', 'start',
+                    'alphabetic', this.config.noteColor, 1, this.config.fontFamily);
+      }
+      // Below the signature row, which sits above the first line (see musicTop()).
+      if (k === 0) this.topRoom = Math.max(this.topRoom, 0.45 * this.config.noteHeight - y - 2.2 * this.config.noteHeight);
+    }
+  }
+
+  /** Fork: when measure `m` ends, in quarters. */
+  private endOf(m: MeasureFrame): number {
+    const b = m.blocks[m.blocks.length - 1];
+    return b ? b.t + b.length : 0;
+  }
+
   /** Fork: the vertical scale of a barline's path. */
   private barScaleY(): number {
     // Adjust bar height based on estimated content height or fixed value
@@ -788,7 +935,8 @@ export class JianpuSVGRender {
     g.setAttribute('data-measure', `${Math.floor(block.measureNumber)}`);
     // line -1 until placed: justifying the line before must not take it (or what ends in it) for its own.
     this.measure = { g, number: Math.floor(block.measureNumber + 1e-6), line: -1, offset: 0, width: 0,
-                     blocks: [], shiftStart: 0, bars: [], beams: [], syllables: [], under: [] };
+                     blocks: [], shiftStart: 0, bars: [], beams: [], syllables: [], under: [],
+                     closeLeft: 0, closeWidth: LINE_STROKE_WIDTH, clear: this.clearance(block) };
   }
 
   /**
@@ -837,16 +985,17 @@ export class JianpuSVGRender {
    * right; `widening` how much longer all this makes the line.
    */
   private spaceLyrics(measures: MeasureFrame[]): { lead: number; widening: number } {
+    const opening = this.openingLead(measures[0]);
     if (!measures.some((m) => m.syllables.length > 0)) {
       // A measure may come from being tried on a line with lyrics, which held its springs out.
       if (this.sung) for (const m of measures) for (const b of m.blocks) b.held = undefined;
-      return { lead: 0, widening: 0 };
+      return { lead: opening, widening: opening };
     }
-    const lead = spaceSyllables(measures.map((m) => ({
+    const lead = Math.max(opening, spaceSyllables(measures.map((m) => ({
       springs: m.blocks,
       after: m.width - m.blocks.reduce((sum, b) => sum + Math.max(b.min, b.ideal), 0),
       syllables: m.syllables.map((s) => this.syllableExtent(s, s.block, 0)),
-    })), 2 * this.staffSpace, WORD_GAP * this.staffSpace, HYPHEN_GAP * this.staffSpace);
+    })), 2 * this.staffSpace, WORD_GAP * this.staffSpace, HYPHEN_GAP * this.staffSpace));
     return { lead, widening: lead + lineGrowth(measures.map((m) => m.blocks), 0, 0, 0) };
   }
 
@@ -921,6 +1070,7 @@ export class JianpuSVGRender {
       }
     }
     this.drawBarNumber(k, this.settle(k));
+    this.drawRepeats(k);
   }
 
   /**
@@ -1002,7 +1152,8 @@ export class JianpuSVGRender {
       const columns = measureColumns(blocks, length, shortest, staffSpace);
       const xs = [0];
       for (const s of columns.springs) xs.push(xs[xs.length - 1] + Math.max(s.ideal, s.min));
-      const closeX = xs[xs.length - 1] + LINE_STROKE_WIDTH / 2;
+      const closeWidth = Math.max(LINE_STROKE_WIDTH, ...frames.map((f) => (f ? f.m.closeWidth : 0)));
+      const closeX = xs[xs.length - 1] + closeWidth - LINE_STROKE_WIDTH / 2;
       const after = Math.max(...frames.map((f) => (f ? f.width - (f.m.closingBarX ?? f.width) : 0)));
       // Every part's syllables, each on the shared column its note starts at.
       const syllables: Syllable[] = [];
@@ -1021,8 +1172,10 @@ export class JianpuSVGRender {
     // As spaceLyrics() does for one part.
     const sung = measures.some((m) => m.syllables.length > 0);
     const spaceLyrics = (line: typeof measures) => {
-      if (!sung) return { lead: 0, widening: 0 };
-      const lead = spaceSyllables(line, 2 * staffSpace, WORD_GAP * staffSpace, HYPHEN_GAP * staffSpace);
+      const opening = Math.max(0, ...(line.length ? line[0].frames : []).map((f, p) => live[p].openingLead(f?.m)));
+      if (!sung) return { lead: opening, widening: opening };
+      const lead = Math.max(opening,
+                            spaceSyllables(line, 2 * staffSpace, WORD_GAP * staffSpace, HYPHEN_GAP * staffSpace));
       return { lead, widening: lead + lineGrowth(line.map((m) => m.springs), 0, 0, 0) };
     };
 
@@ -1335,7 +1488,8 @@ export class JianpuSVGRender {
   private drawBarNumber(k: number, incoming: SVGPathElement[]): void {
     const line = this.lines[k];
     if (k === 0 || !line.measures.length || !this.barNumbers) return;
-    const n = printedBarNumber(line.measures[0].number, !!this.jianpuInfo.anacrusis);
+    const n = printedBarNumber(line.measures[0].number, !!this.jianpuInfo.anacrusis)
+      - this.repeats.joinedBefore(line.measures[0].number - 1);
     const size = this.barNumberFontSize();
     const middleToBaseline = MIDDLE_TO_BASELINE;
     const nf = this.numberFontSize;
@@ -1532,6 +1686,7 @@ export class JianpuSVGRender {
             // whose staff space is 5 pt; ours are numberFontSize px.
             this.staffSpace = this.numberFontSize * 5 / 11;
             this.shortestQ = this.commonShortest();
+            this.repeats = new RepeatIndex(this.jianpuInfo.repeats);
             if (!this.lines.length) this.lineStartX = this.barNumberGutter();
         }
 
@@ -1550,11 +1705,8 @@ export class JianpuSVGRender {
                          // next-note semi-fixed-space 0.9 to the next note.
                          // The fixed half of that grows until a first note's accidental clears the
                          // barline by 0.3 staff spaces (lily/staff-spacing.cc, min_dist_correction).
-                         const barX = contentWidth + LINE_STROKE_WIDTH / 2;
-                         this.recordBar(this.drawBarLine(this.measure.g, barX), barX, true);
-                         const clear = Math.max(0, this.overhang(block) - this.staffSpace * 0.15);
-                         this.unplaced.push({ m: this.measure,
-                                              width: contentWidth + LINE_STROKE_WIDTH + this.staffSpace * 0.9 + clear });
+                         const after = this.closeMeasure(this.measure, contentWidth);
+                         this.unplaced.push({ m: this.measure, width: contentWidth + after + this.clearance(block) });
                      }
                      this.startMeasure(block);
                      contentWidth = 0;
@@ -1820,10 +1972,13 @@ export class JianpuSVGRender {
         const isFinalBlock = this.jianpuModel.isLastMeasureAtQ(block.start + block.length);
         if (isFinalBlock) {
             const barX = x + blockWidth + (this.measure ? LINE_STROKE_WIDTH / 2 : 0);
-            if (this.measure) this.drawFinalBarLine(this.target(), barX);   // fork: wrapped, as the PDF ends
+            let barWidth = LINE_STROKE_WIDTH;
+            if (this.measure && this.repeats.endsAt(this.measure.number - 1)) {
+                barWidth = this.closeMeasure(this.measure, x + blockWidth);   // fork: the score ends in `:|.`
+            } else if (this.measure) this.drawFinalBarLine(this.target(), barX);   // fork: wrapped, as the PDF ends
             else this.recordBar(this.drawBarLine(this.target(), barX), barX, true);
             if (isCompact) {
-                blockWidth += LINE_STROKE_WIDTH;
+                blockWidth += barWidth;
             }
         }
 
