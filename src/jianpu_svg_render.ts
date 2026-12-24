@@ -121,6 +121,13 @@ export interface JianpuSVGRenderConfig {
    */
   lineWidth?: number;
   /**
+   * Fork: wraps like lineWidth, but gives the length of the staff itself in
+   * staff spaces -- what LilyPond's `line-width` is -- instead of the width of
+   * the drawing in pixels: the room for the bar numbers, which the PDF hangs
+   * in the page margin, comes on top. Overrides lineWidth.
+   */
+  staffLength?: number;
+  /**
    * Fork: with lineWidth, draw the measures but leave them off the lines:
    * alignSystem() then lays out this renderer together with the other parts
    * of the same score, so that they share their line breaks and every
@@ -415,6 +422,7 @@ export class JianpuSVGRender {
       showTempoMarking: config.showTempoMarking ?? false,
       onNoteClick: config.onNoteClick, // 可选回调，无默认值
       lineWidth: config.lineWidth ?? 0,
+      staffLength: config.staffLength ?? 0,
       layoutLater: config.layoutLater ?? false,
     };
 
@@ -530,6 +538,10 @@ export class JianpuSVGRender {
     this.currentKeyLabel = this.jianpuModel.measuresInfo.keySignatureLabelAtQ(0);
     this.currentTimeSignature = this.jianpuModel.measuresInfo.timeSignatureAtQ(0) ?? DEFAULT_TIME_SIGNATURE;
     this.currentTempoQpm = this.jianpuModel.measuresInfo.tempoAtQ(0);
+    if (this.config.staffLength > 0) {
+      this.staffSpace = this.numberFontSize * 5 / 11;
+      this.setLineWidth(this.barNumberGutter());
+    }
     this.drawHeader();
     this.drawSignatures(this.overlayG, 0, true, true, this.drawsTempo()); // Draw initial signatures in overlay
     this.updateLayout(); // Set initial sizes
@@ -629,6 +641,16 @@ export class JianpuSVGRender {
     // the digits' centre line, the signatures' lower edge reached ~0.4 below theirs.
     const verticalPadding = this.config.noteHeight * 2.2;
     return this.headerHeight + this.yBaseline + verticalPadding + this.topRoom;
+  }
+
+  /** Fork: with staffLength, the width of a drawing whose music starts at x = `start`. */
+  private setLineWidth(start: number): void {
+    if (this.config.staffLength > 0) this.config.lineWidth = start + (this.config.staffLength - 2) * this.staffSpace;
+  }
+
+  /** Fork: how wide the score is laid out, in pixels (see lineWidth and staffLength); 0 when it is not wrapped. */
+  public get layoutWidth(): number {
+    return this.wraps() ? this.config.lineWidth : 0;
   }
 
   /** Fork: whether this pass wraps the score into lines (see config.lineWidth). */
@@ -1121,12 +1143,13 @@ export class JianpuSVGRender {
       return false;
     }
     const staffSpace = live[0].staffSpace;
-    const lineWidth = Math.min(...live.map((r) => r.config.lineWidth));
     const lineStartX = Math.max(...live.map((r) => r.lineStartX));
     live.forEach((r) => {
       r.unplaced = [];
       r.lineStartX = lineStartX;
+      r.setLineWidth(lineStartX);
     });
+    const lineWidth = Math.min(...live.map((r) => r.config.lineWidth));
     const framesOf = drawn.map((frames) => frames!);   // none is null once matched
     const numbers = Array.from(starts.keys()).sort((a, b) => a - b);
     const shortest = commonShortestOf(numbers.map((n) => {
