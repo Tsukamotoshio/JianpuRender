@@ -2903,6 +2903,11 @@ private placeLyrics(): void {
                 if (u.x0 < x1 && u.x1 > x0) top = Math.max(top, u.bottom + 0.5 * ss + ascent - row);
             });
         }
+        // A verse with only its number here hangs before the line's first note, where nothing keeps it down.
+        verses.forEach((verse, n) => {
+            if (placed.some(({ s }) => s.verse === verse && s.el)) return;
+            top = Math.max(top, (BAR_HALF + 0.5 - n * VERSE_PITCH) * ss + this.lyricFontSize() * LYRIC_ASCENT);
+        });
         verses.forEach((verse, n) => rows.set(verse, top + n * VERSE_PITCH * ss));
         for (const { s, x } of placed) {
             const y = `${rows.get(s.verse)}`;
