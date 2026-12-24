@@ -19,8 +19,8 @@ import {
   COMPOSER_Y, PAGE_GAP, PAGE_HEIGHT, PAGE_MARGIN, PAGE_NUMBER_Y, STAFF_PITCH, SystemBox, TITLE_Y, firstStaffY, paginate,
 } from './paper';
 import {
-  ACCIDENTAL_Y, AUGMENTATION_DOT, BAR_HALF, BAR_WIDTH, DASH, DIGIT_BASELINE, DIGIT_WIDTH, DYNAMIC, DYNAMIC_PADDING,
-  HAIRPIN_BAR_PADDING, HAIRPIN_HALF, HAIRPIN_MARK_GAP, HAIRPIN_STROKE, HAIRPIN_TO_BAR, THIN_LINE, TIE_STROKE, TIE_X, UNDERLINE_WIDTH, accidental, octaveDots, tieShape, underlineY,
+  FINAL_BAR_WIDTH, ACCIDENTAL_Y, AUGMENTATION_DOT, BAR_HALF, BAR_WIDTH, DASH, DIGIT_BASELINE, DIGIT_WIDTH, DYNAMIC, DYNAMIC_PADDING,
+  HAIRPIN_BAR_PADDING, HAIRPIN_HALF, HAIRPIN_MARK_GAP, HAIRPIN_STROKE, HAIRPIN_TO_BAR, KEY, TEMPO, THIN_LINE, TIE_STROKE, TIE_X, TIME, UNDERLINE_WIDTH, accidental, octaveDots, splitKey, tieShape, underlineY,
 } from './engraving';
 import {
   LINE_STROKE_WIDTH, COMPACT_SPACING_FACTOR, UNDERLINE_SPACING_FACTOR,
@@ -108,6 +108,12 @@ export interface JianpuSVGRenderConfig {
    * when not given. Must be loaded before drawing.
    */
   textFontFamily?: string;
+  /**
+   * Fork: font family of the figures of the time signature, stacked while
+   * wrapping: a music font whose digits are half an em tall. textFontFamily's
+   * bold when not given. Must be loaded before drawing.
+   */
+  timeFontFamily?: string;
   /** Explicitly set the width of the SVG container */
   width?: number;
    /** Explicitly set the height of the SVG container */
@@ -141,6 +147,8 @@ export interface JianpuSVGRenderConfig {
    * in the page margin, comes on top. Overrides lineWidth.
    */
   staffLength?: number;
+  /** Fork: while wrapping, how far the first line is indented, in staff spaces. Default 0. */
+  firstIndent?: number;
   /**
    * Fork: with staffLength, lay the lines out on A4 pages, as LilyPond does
    * with its default margins (see paper.ts), and draw the sheets: the layout
@@ -324,12 +332,15 @@ export class JianpuSVGRender {
   private linePages: number[] = [];  // Fork: the page each line is on (config.paper)
   private headerG: SVGGElement;      // Fork: title block at the top of mainSVG, above mainG
   private headerHeight = 0;          // Fork: height the title block takes; everything else sits below it
-  private topRoom = 0;               // Fork: extra room above the first line, for its volta bracket
+  private topRoom = 0;               // Fork: extra room above the first line, for its volta bracket, key and tempo
   private repeats = new RepeatIndex();   // Fork: the score's repeats (see drawRepeats())
   private musicBottom: number | null = null;   // Fork: lowest point drawn, for wrapping (see reachDown); null: nothing
   private headerMinWidth = 0;        // Fork: the title block's width, so a short score still holds it
   private leftMargin = 0;            // Fork: room before the first note for its accidental
   private lineStartX = 0;            // Fork: where a wrapped line's music starts (room for its bar number)
+  private firstLead = 0;             // Fork: how much later the first line's does (indent, time signature)
+  private indent = 0;                // Fork: the first line's indent, in staff spaces: config.firstIndent, or less (see fitIndent())
+  private keyWidth = 0;              // Fork: how wide the key at the head of the first line is
   // Fork: line wrapping (config.lineWidth); see MeasureFrame.
   private lines: LineInfo[] = [];
   private measure: MeasureFrame | null = null;   // the measure being drawn, while wrapping
@@ -343,13 +354,10 @@ export class JianpuSVGRender {
   // Fork: the measures drawn in this pass, waiting to go onto lines, and how wide each is
   private unplaced: Array<{ m: MeasureFrame; width: number }> = [];
   // Fork: laid out as one part of a system (alignSystem): whether its lines print
-  // bar numbers (only the top part's do), and where its signature row sits when
-  // not at the top left of its SVG.
+  // bar numbers (only the top part's do).
   private barNumbers = true;
-  private overlayX = 0;
   // Fork: whether any lyrics have been drawn while wrapping.
   private sung = false;
-  private overlayY: number | null = null;
 
   // State
   private signaturesBlinking: boolean;
@@ -447,6 +455,8 @@ export class JianpuSVGRender {
       fontFamily: config.fontFamily ?? 'sans-serif',
       digitFontFamily: config.digitFontFamily ?? config.fontFamily ?? 'sans-serif',
       textFontFamily: config.textFontFamily ?? config.fontFamily ?? 'sans-serif',
+      timeFontFamily: config.timeFontFamily ?? '',
+      firstIndent: config.firstIndent ?? 0,
       width: config.width ?? 0, // Auto-width by default
       height: config.height ?? 0, // Auto-height by default
       showBarNumbers: config.showBarNumbers ?? false,
@@ -514,8 +524,7 @@ export class JianpuSVGRender {
     this.barNumbers = true;
     this.sung = false;
     this.topRoom = 0;
-    this.overlayX = 0;
-    this.overlayY = null;
+    this.indent = this.config.firstIndent;
     this.linePages = [];
     this.div.style.position = 'relative'; // Needed for overlay positioning
     this.div.style.overflow = 'hidden'; // Hide internal scrollbars if parentElement scrolls
@@ -574,11 +583,11 @@ export class JianpuSVGRender {
     this.currentTempoQpm = this.jianpuModel.measuresInfo.tempoAtQ(0);
     if (this.config.staffLength > 0) {
       this.staffSpace = this.numberFontSize * 5 / 11;
-      if (this.config.paper) this.overlayX = PAGE_MARGIN * this.staffSpace;
       this.setLineWidth(this.barNumberGutter());
     }
     this.drawHeader();
-    this.drawSignatures(this.overlayG, 0, true, true, this.drawsTempo()); // Draw initial signatures in overlay
+    // Fork: while wrapping they belong to the first line (see drawFirstSignatures()).
+    if (!this.wraps()) this.drawSignatures(this.overlayG, 0, true, true, this.drawsTempo()); // Draw initial signatures in overlay
     this.updateLayout(); // Set initial sizes
   }
 
@@ -693,7 +702,8 @@ export class JianpuSVGRender {
     const right = PAGE_MARGIN + this.config.staffLength;
     if (title) text('title', title, (PAGE_MARGIN + right) / 2, TITLE_Y, this.numberFontSize * Math.pow(2, 3 / 6), 'middle');
     if (composer) text('composer', composer, right, COMPOSER_Y, this.numberFontSize * Math.pow(2, 1 / 6), 'end');
-    this.headerHeight = firstStaffY(!!title, !!composer, this.drawsTempo()) * ss - this.musicTop();
+    this.headerHeight = firstStaffY(!!title, !!composer, this.drawsTempo(),
+                                    KEY.above[splitKey(this.keyCaption()).sign]) * ss - this.musicTop();
   }
 
   /** Fork: where the first line of music sits, below the title block and the signatures. */
@@ -892,7 +902,7 @@ export class JianpuSVGRender {
     const thinWidth = this.barWidth();
     const thick = thinWidth * 3.16;
     const thickX = x + thinWidth / 2 - thick / 2;
-    const thinX = thickX - thick / 2 - thinWidth * 1.6 - thinWidth / 2;
+    const thinX = x - (FINAL_BAR_WIDTH - 1) * thinWidth;
     const thin = this.drawBarLine(container, thinX);
     thin.setAttribute('data-bar', 'final-thin');
     const bar = this.drawBarLine(container, thickX);
@@ -935,8 +945,17 @@ export class JianpuSVGRender {
 
   /** Fork: how far the first note of a line that starts with `m` moves right for a `|:` before it. */
   private openingLead(m: MeasureFrame | undefined): number {
-    if (!m || !this.repeats.startsAt(m.number - 1)) return 0;
-    const width = barShape('start', this.staffSpace, this.barWidth()).width;
+    if (!m) return 0;
+    const ss = this.staffSpace;
+    const repeat = this.repeats.startsAt(m.number - 1);
+    const width = repeat ? barShape('start', ss, this.barWidth()).width : 0;
+    if (m.number === 1) {   // after the time signature: firstLead has the usual room
+      const hang = m.clear > 0 ? m.clear / ss + 0.15 : 0;   // see clearance()
+      const room = repeat ? TIME.toRepeat + width / ss + Math.max(TIME.repeatToNote, TIME.repeatToAccidental + hang)
+        : Math.max(TIME.after, TIME.toAccidental + hang);
+      return (room - TIME.after) * ss;
+    }
+    if (!repeat) return 0;
     return Math.max(0, width + this.staffSpace * 0.9 + m.clear - 2 * this.staffSpace);
   }
 
@@ -973,6 +992,7 @@ export class JianpuSVGRender {
    * the pieces run to the line's ends unhooked.
    */
   private drawRepeats(k: number): void {
+    const ss = this.staffSpace;
     const line = this.lines[k];
     const count = line.measures.length;
     const measureOf = (i: number) => line.measures[i].number - 1;
@@ -981,8 +1001,8 @@ export class JianpuSVGRender {
     const closes: number[] = [];
     line.measures.forEach((m, i) => {
       if (i === 0) {
-        const left = this.staffStartX();
         const starts = this.repeats.startsAt(measureOf(0));
+        const left = k === 0 && starts ? this.lineStartX + this.firstLead + (TIME.toRepeat - TIME.after) * ss : this.staffStartX(k);
         opens.push(left + (starts ? this.drawRepeatBar(m.g, 'start', left - m.offset).openAt : 0));
       }
       const atEnd = i === count - 1;
@@ -1001,7 +1021,6 @@ export class JianpuSVGRender {
       }
       if (atEnd) closes[i] = line.end!;
     });
-    const ss = this.staffSpace;
     for (const volta of this.repeats.voltas) {
       const spanned = line.measures.map((_, i) => i).filter((i) => volta.first <= measureOf(i) && measureOf(i) <= volta.last);
       if (!spanned.length) continue;
@@ -1030,8 +1049,7 @@ export class JianpuSVGRender {
         drawSVGText(g, volta.label, opens[from] + 0.92 * ss, y + 1.78 * ss, `${1.75 * ss}px`, 'bold', 'start',
                     'alphabetic', this.config.noteColor, 1, this.config.textFontFamily);
       }
-      // Below the signature row, which sits above the first line (see musicTop()).
-      if (k === 0) this.topRoom = Math.max(this.topRoom, 0.45 * this.config.noteHeight - y - 2.2 * this.config.noteHeight);
+      if (k === 0) this.roomAbove(-y);
     }
   }
 
@@ -1077,14 +1095,15 @@ export class JianpuSVGRender {
   private newLine(): LineInfo {
     const g = createSVGGroupChild(this.musicG);
     g.setAttribute('data-line', `${this.lines.length}`);
-    const line: LineInfo = { g, x: this.lineStartX, measures: [], lead: 0, hairpins: [] };
+    if (!this.lines.length) this.drawFirstSignatures(g);
+    const line: LineInfo = { g, x: this.lineStartX + (this.lines.length ? 0 : this.firstLead), measures: [], lead: 0, hairpins: [] };
     this.lines.push(line);
     return line;
   }
 
   /** Fork: starts the group that the measure beginning with `block` is drawn into. */
   private startMeasure(block: JianpuBlock): void {
-    const line = this.lines.length ? this.lines[this.lines.length - 1] : this.newLine();
+    const line = this.lines[this.lines.length - 1];
     const g = createSVGGroupChild(line.g);
     g.setAttribute('data-measure', `${Math.floor(block.measureNumber)}`);
     // line -1 until placed: justifying the line before must not take it (or what ends in it) for its own.
@@ -1122,6 +1141,8 @@ export class JianpuSVGRender {
       line.lead = this.spaceLyrics(line.measures).lead;   // back to what it needs without m
       this.justifyLine(this.lines.length - 1, false);
       line = this.newLine();
+    } else if (!line.measures.length && this.lines.length === 1) {
+      line.x -= this.fitIndent(line.x + end + this.spaceLyrics([m]).widening - this.config.lineWidth);
     }
     // Drawn into the line that was last when it began; it belongs to the one it goes on.
     if (m.g.parentNode !== line.g) line.g.appendChild(m.g);
@@ -1277,10 +1298,13 @@ export class JianpuSVGRender {
     const staffSpace = live[0].staffSpace;
     const barWidth = live[0].barWidth();
     const lineStartX = Math.max(...live.map((r) => r.lineStartX));
+    const firstLead = Math.max(...live.map((r) => r.firstLead));
     live.forEach((r) => {
       r.unplaced = [];
       r.lineStartX = lineStartX;
+      r.firstLead = firstLead;
       r.setLineWidth(lineStartX);
+      r.placeFirstSignatures();
     });
     const lineWidth = Math.min(...live.map((r) => r.config.lineWidth));
     const framesOf = drawn.map((frames) => frames!);   // none is null once matched
@@ -1337,7 +1361,9 @@ export class JianpuSVGRender {
 
     // Line breaks, as placeMeasure() makes them for one part.
     const lines: Array<typeof measures> = [[]];
-    let x = lineStartX;
+    const over = lineStartX + firstLead + measures[0].closeX + barWidth / 2 + spaceLyrics([measures[0]]).widening - lineWidth;
+    const cuts = live.map((r) => r.fitIndent(over));   // the same for all: they have the same indent
+    let x = lineStartX + firstLead - cuts[0];
     for (const m of measures) {
       const line = lines[lines.length - 1];
       if (line.length > 0
@@ -1379,12 +1405,13 @@ export class JianpuSVGRender {
         && justified.every(({ end }) => end <= lineWidth + 1e-6);
     live.forEach((r, p) => {
       r.barNumbers = !stack || p === 0;   // LilyPond numbers a system once, over its top staff
+      if (stack && p > 0) r.dropKeyAndTempo();   // and prints these once
     });
 
     lines.forEach((line, k) => {
       const { last, end, moved } = justified[k];
       live.forEach((r, p) => {
-        const lineInfo = k === 0 && r.lines.length ? r.lines[0] : r.newLine();
+        const lineInfo = k === 0 ? r.lines[0] : r.newLine();
         // Where each of this part's points now is, relative to where it was drawn:
         // a block by the column it starts at, the closing barline by the measure's.
         const disps = new Map<MeasureFrame, (at: number) => number>();
@@ -1448,8 +1475,7 @@ export class JianpuSVGRender {
    * the rules of paper.ts. Also draws the sheets, in the first part's SVG --
    * the one that lies under the others.
    */
-  private static placeOnSheets(parts: JianpuSVGRender[], boxes: Array<Array<{ top: number; bottom: number }>>,
-                               signatureTop: number[]): number[][] {
+  private static placeOnSheets(parts: JianpuSVGRender[], boxes: Array<Array<{ top: number; bottom: number }>>): number[][] {
     const top = parts[0];
     const ss = top.staffSpace;
     const systems: SystemBox[] = [];
@@ -1460,7 +1486,7 @@ export class JianpuSVGRender {
       offsets[k] = parts.map((r, p) => {
         const box = boxes[p][k];
         if (!box) return 0;
-        const inkTop = Math.min(box.top, k === 0 && p > 0 ? signatureTop[p] : 0) / ss;
+        const inkTop = Math.min(box.top, 0) / ss;
         const y: number = above
           ? above.y + Math.max(STAFF_PITCH, above.bottom - inkTop + (above.sung ? 1.5 : 1)) : 0;
         above = { y, bottom: box.bottom / ss, sung: r.sings(k) };
@@ -1518,13 +1544,11 @@ export class JianpuSVGRender {
    * the next -- so a system's staves sit at 3/4 of the pitch between
    * systems, the pitch stackLines() keeps between the lines of one part.
    * Either is widened, as there, when what hangs below one line and what
-   * rises above the next need the room; the first line of a part below the
-   * top one also has its signature row above it, moved right of the line
-   * that marks the system (below), which would otherwise cross it. Coordinates are the SVG's,
+   * rises above the next need the room. Coordinates are the SVG's,
    * which all the parts share; each part's lines are drawn from its own
    * musicTop(). A system is marked by a thin line down its left edge, from
-   * the top of its first staff's barlines to the bottom of its last's
-   * (LilyPond's SystemStartBar).
+   * the middle of its first staff to that of its last (LilyPond's
+   * SystemStartBar, on staves without lines).
    */
   private static stackSystem(parts: JianpuSVGRender[]): void {
     const noteHeight = parts[0].config.noteHeight;
@@ -1543,20 +1567,10 @@ export class JianpuSVGRender {
         return { top: 0, bottom: 0 };   // not rendered
       }
     }));
-    // 签名行画在 overlay 里，基线在第一行数字之上 lift 处（musicTop() 与 updateLayout() 的差）
-    const lift = (r: JianpuSVGRender) => r.musicTop() - r.headerHeight - r.yBaseline;
-    const signatureTop = parts.map((r) => {
-      try {
-        const box = r.overlayG.getBBox();
-        return box.height > 0 ? box.y - lift(r) : 0;
-      } catch (e) {
-        return 0;
-      }
-    });
     const lineCount = Math.max(...parts.map((r) => r.lines.length));
     const at: number[][] = parts.map(() => []);   // where line k of part p sits, in SVG y
     parts.forEach((r) => { r.musicBottom = null; });
-    const sheets = parts[0].config.paper ? JianpuSVGRender.placeOnSheets(parts, boxes, signatureTop) : null;
+    const sheets = parts[0].config.paper ? JianpuSVGRender.placeOnSheets(parts, boxes) : null;
     let previous: { y: number; bottom: number; gap: number } | null = null;
     for (let k = 0; k < lineCount; k++) {
       parts.forEach((r, p) => {
@@ -1564,17 +1578,11 @@ export class JianpuSVGRender {
         if (!box) return;
         let y = r.musicTop();
         if (previous) {
-          const top = k === 0 ? Math.min(box.top, signatureTop[p]) : box.top;
-          y = sheets ? sheets[p][k] : Math.max(previous.y + (p === 0 ? between : within), previous.y + previous.bottom - top + previous.gap);
+          y = sheets ? sheets[p][k] : Math.max(previous.y + (p === 0 ? between : within), previous.y + previous.bottom - box.top + previous.gap);
         }
         at[p][k] = y;
         r.lines[k].g.setAttribute('transform', `translate(0, ${y - r.musicTop()})`);
         r.reachDown(y - r.musicTop(), box);
-        if (k === 0 && p > 0) {
-          // 下面声部的签名行落在系统起始竖线经过的地方，挪到线的右边
-          r.overlayY = y - lift(r);
-          r.overlayX = r.staffStartX() + r.staffSpace;
-        }
         previous = { y, bottom: box.bottom, gap: gapBelow(r, k, p === parts.length - 1) };
       });
     }
@@ -1587,9 +1595,9 @@ export class JianpuSVGRender {
       const y0 = at[0][k];
       const y1 = at[last][k];
       if (y0 === undefined || y1 === undefined) continue;
-      const x = top.staffStartX();
+      const x = top.staffStartX(k);
       const bar = document.createElementNS(SVGNS, 'path');
-      bar.setAttribute('d', `M ${x} ${y0 - half - top.musicTop()} V ${y1 + half - top.musicTop()}`);
+      bar.setAttribute('d', `M ${x} ${y0 - top.musicTop()} V ${y1 - top.musicTop()}`);
       setStroke(bar, top.config.noteColor, THIN_LINE * top.staffSpace);
       bar.setAttribute('data-system-start', `${k}`);
       top.musicG.appendChild(bar);
@@ -1667,9 +1675,113 @@ export class JianpuSVGRender {
     return incoming;
   }
 
-  /** Fork: where LilyPond's staff begins on a wrapped line: 2 staff spaces before its first note. */
-  private staffStartX(): number {
-    return this.lineStartX - 2 * this.staffSpace;
+  /** Fork: where LilyPond's staff begins on wrapped line `k`: 2 staff spaces before its first note, the first line's at the indent. */
+  private staffStartX(k = 1): number {
+    return this.lineStartX + ((k === 0 ? this.indent : 0) - 2) * this.staffSpace;
+  }
+
+  /** Fork: makes sure the first line has room for what rises `rise` px above its digits' centre. */
+  private roomAbove(rise: number): void {
+    if (this.config.paper) return;   // firstStaffY() has it
+    this.topRoom = Math.max(this.topRoom, rise + 1.5 * this.staffSpace - 3.7 * this.config.noteHeight);
+  }
+
+  /**
+   * Fork: while wrapping, the key, time signature and tempo at the head of the
+   * first line, as LilyPond prints them (see KEY, TIME, TEMPO), and the room
+   * they take before its first note (firstLead). In a group whose x = 0 is the
+   * left edge of the staff.
+   */
+  private drawFirstSignatures(line: SVGGElement): void {
+    const ss = this.staffSpace;
+    const color = this.config.noteColor;
+    const text = (g: SVGGElement, content: string, x: number, y: number, size: number, weight: string, family: string) =>
+      drawSVGText(g, content, x, y, `${size}px`, weight, 'start', 'alphabetic', color, 1, family);
+    const g = createSVGGroupChild(line);
+    g.setAttribute('data-first-signatures', '');
+
+    const time = createSVGGroupChild(g);
+    time.setAttribute('data-signature', 'time');
+    const family = this.config.timeFontFamily;
+    const size = (family ? TIME.size : TIME.size * 0.69) * ss;   // digits 2 staff spaces tall either way
+    const rows = [this.currentTimeSignature.numerator, this.currentTimeSignature.denominator].map((n, i) => {
+      const el = text(time, `${n}`, 0, i * 2 * ss, size, family ? 'normal' : 'bold', family || this.config.textFontFamily);
+      return { el, width: measureSVGTextWidth(el, `${n}`, `${size}px`) };
+    });
+    const width = Math.max(...rows.map((r) => r.width));
+    for (const r of rows) r.el.setAttribute('x', `${TIME.x * ss + (width - r.width) / 2}`);
+
+    const tempo = this.drawsTempo();
+    if (tempo) {
+      const mark = createSVGGroupChild(g);
+      mark.setAttribute('data-tempo', '');
+      const x = TIME.x * ss;
+      const note = document.createElementNS(SVGNS, 'path');
+      const [cx, cy, sx, top] = [x + TEMPO.headX * ss, TEMPO.headY * ss, x + TEMPO.stemX * ss, TEMPO.stemTop * ss];
+      note.setAttribute('d', `M ${cx + 0.52 * ss},${cy - 0.2 * ss} A ${0.58 * ss} ${0.38 * ss} -25 1 0 ${cx - 0.52 * ss},${cy + 0.2 * ss} `
+        + `A ${0.58 * ss} ${0.38 * ss} -25 1 0 ${cx + 0.52 * ss},${cy - 0.2 * ss} Z `
+        + `M ${sx},${cy - 0.15 * ss} V ${top} H ${sx - 0.1 * ss} V ${cy - 0.15 * ss} Z`);
+      note.setAttribute('fill', color);
+      mark.appendChild(note);
+      text(mark, `= ${this.currentTempoQpm}`, x + TEMPO.text * ss, TEMPO.y * ss, TEMPO.size * ss, 'normal', this.config.textFontFamily);
+    }
+
+    const key = createSVGGroupChild(g);
+    key.setAttribute('data-signature', 'key');
+    const caption = splitKey(this.keyCaption());
+    const y = ((tempo ? KEY.yOverTempo : KEY.y) - KEY.below[caption.sign]) * ss;
+    const name = text(key, caption.text, 0, y, KEY.size * ss, 'normal', this.config.textFontFamily);
+    let keyWidth = measureSVGTextWidth(name, caption.text, `${KEY.size * ss}px`);
+    const sign = accidental(caption.sign);
+    if (sign) {
+      const scale = KEY.signScale * ss;
+      const el = drawSVGPath(key, sign.d, keyWidth + KEY.signGap[caption.sign] * ss, y, scale, scale);
+      el.setAttribute('fill', color);
+      el.setAttribute('fill-rule', caption.sign === 2 ? 'evenodd' : 'nonzero');
+      keyWidth += (KEY.signGap[caption.sign] + (caption.sign === 1 ? 1.39 : 1.01)) * ss;
+    }
+    this.keyWidth = keyWidth;
+    this.firstLead = (this.indent + TIME.x) * ss + width;
+    this.placeFirstSignatures();
+  }
+
+  /** Fork: puts the first line's signatures at its staff's left edge. */
+  private placeFirstSignatures(): void {
+    const g = this.musicG.querySelector(':scope > g > g[data-first-signatures]');
+    const key = g?.querySelector('[data-signature="key"]');
+    if (!g || !key) return;
+    const left = this.staffStartX(0);
+    g.setAttribute('transform', `translate(${left}, 0)`);
+    // Centred on the staff's left edge, as long as that leaves it on the drawing.
+    key.setAttribute('transform', `translate(${Math.max(-this.keyWidth / 2, -left)}, 0)`);
+    this.roomAbove(((KEY.cap + KEY.below[splitKey(this.keyCaption()).sign]) - (this.drawsTempo() ? KEY.yOverTempo : KEY.y)) * this.staffSpace);
+  }
+
+  /** Fork: a lower part of a system: the key and tempo stand once, over its top part. */
+  private dropKeyAndTempo(): void {
+    this.musicG.querySelectorAll('[data-first-signatures] > [data-signature="key"], [data-tempo]').forEach((el) => el.remove());
+  }
+
+  /**
+   * Fork: gives up as much of the first line's indent as its first measure
+   * runs past the line's end (`over`, in pixels), and returns how much that
+   * was: on a line as narrow as a panel the indent must not be what makes the
+   * score scroll sideways. A staff of LilyPond's length keeps it, as there.
+   */
+  private fitIndent(over: number): number {
+    if (this.config.staffLength > 0) return 0;
+    const cut = Math.min(Math.max(0, over), this.indent * this.staffSpace);
+    if (cut > 0) {
+      this.indent -= cut / this.staffSpace;
+      this.firstLead -= cut;
+      this.placeFirstSignatures();
+    }
+    return cut;
+  }
+
+  /** The key's caption: the caller's own, as the pitch class alone loses the mode and the spelling. See KeySignatureInfo.label. */
+  private keyCaption(): string {
+    return this.currentKeyLabel ?? `1=${PITCH_CLASS_NAMES[this.currentKey % 12] ?? 'C'}`;
   }
 
   /**
@@ -1775,11 +1887,9 @@ export class JianpuSVGRender {
         this.mainSVG.setAttribute('height', `${this.height}`);
         this.mainG.setAttribute('transform', `translate(0, ${this.musicTop()})`); // 增加垂直间距
    
-        this.overlaySVG.setAttribute('width', `${200 + this.overlayX}`);
+        this.overlaySVG.setAttribute('width', '200');
         this.overlaySVG.setAttribute('height', `${this.height}`);
-        // 签名保持原位置；系统里下面的声部例外，跟着它自己的第一行走（见 stackSystem）
-        this.overlayG.setAttribute('transform',
-          `translate(${this.overlayX}, ${this.overlayY ?? this.headerHeight + this.yBaseline})`);
+        this.overlayG.setAttribute('transform', `translate(0, ${this.headerHeight + this.yBaseline})`); // 签名保持原位置
    }
 
   /**
@@ -1906,7 +2016,10 @@ export class JianpuSVGRender {
                 this.mostLines = Math.max(this.mostLines, b.durationLines ?? 0);
             });
             this.repeats = new RepeatIndex(this.jianpuInfo.repeats);
-            if (!this.lines.length) this.lineStartX = this.barNumberGutter();
+            if (!this.lines.length) {
+                this.lineStartX = this.barNumberGutter();
+                this.newLine();   // also without a note to put on it: it holds the signatures
+            }
         }
 
         let blockIndex = 0;
@@ -2194,10 +2307,13 @@ export class JianpuSVGRender {
         const isFinalBlock = this.jianpuModel.isLastMeasureAtQ(block.start + block.length);
         if (isFinalBlock) {
             let barWidth = this.barWidth();
-            const barX = x + blockWidth + (this.measure ? barWidth / 2 : 0);
+            const barX = x + blockWidth;
             if (this.measure && this.repeats.endsAt(this.measure.number - 1)) {
                 barWidth = this.closeMeasure(this.measure, x + blockWidth);   // fork: the score ends in `:|.`
-            } else if (this.measure) this.drawFinalBarLine(this.target(), barX);   // fork: wrapped, as the PDF ends
+            } else if (this.measure) {   // fork: wrapped, as the PDF ends: the last note's room is up to the thin line
+                this.measure.closeWidth = barWidth = FINAL_BAR_WIDTH * barWidth;
+                this.drawFinalBarLine(this.target(), barX + barWidth - this.barWidth() / 2);
+            }
             else this.recordBar(this.drawBarLine(this.target(), barX), barX, true);
             if (isCompact) {
                 blockWidth += barWidth;
@@ -2780,8 +2896,11 @@ private placeLyrics(): void {
         if (left < 0 && !atLineEnd) return;
         for (let n = 0; n < count; n++) {
             const x = x0 + n * 10 * ss + Math.max(0, left) / 2;
+            // At a line's end LilyPond lets it run into the margin; a drawing without one ends there.
+            const shown = this.config.paper ? length : Math.min(length, this.config.lineWidth - x);
+            if (shown <= 0) continue;
             const dash = document.createElementNS(SVGNS, 'path');
-            dash.setAttribute('d', `M ${x} ${y - (0.42 + 0.065) * ss} h ${length}`);
+            dash.setAttribute('d', `M ${x} ${y - (0.42 + 0.065) * ss} h ${shown}`);
             setStroke(dash, this.config.noteColor, 0.13 * ss);
             dash.setAttribute('data-lyric-hyphen', `${verse}`);
             groups[k].appendChild(dash);
@@ -3031,12 +3150,7 @@ private drawRest(block: JianpuBlock, x: number, blockGroup: SVGGElement): number
 
        // --- Key Signature (e.g., 1=C) ---
        if (drawKey) {
-           // Prefer the caller's caption: rebuilding it from the pitch class
-           // loses both the mode (minor reads as its relative major) and the
-           // spelling (Bb reads as A#). See KeySignatureInfo.label.
-           const keyText = this.currentKeyLabel
-               ?? `1=${PITCH_CLASS_NAMES[this.currentKey % 12] ?? 'C'}`;
-           const keySig = drawSVGText(container, keyText, currentX, 0, keyFontSize, 'normal', 'start', 'middle', this.config.noteColor, 1, this.config.textFontFamily);
+           const keySig = drawSVGText(container, this.keyCaption(), currentX, 0, keyFontSize, 'normal', 'start', 'middle', this.config.noteColor, 1, this.config.textFontFamily);
            // Fork: mark it so a host can hit-test the caption and edit in place.
            // Same idea as the stable `data-id` on note groups -- without a
            // handle these are anonymous <text> nodes and nothing can find them.
@@ -3241,7 +3355,7 @@ private drawRest(block: JianpuBlock, x: number, blockGroup: SVGGElement): number
 
         if (needsRedraw) {
             while (this.overlayG.lastChild) this.overlayG.removeChild(this.overlayG.lastChild);
-            this.drawSignatures(this.overlayG, 0, true, true, this.drawsTempo());
+            if (!this.wraps()) this.drawSignatures(this.overlayG, 0, true, true, this.drawsTempo());
             // Blinking logic on scroll update
              if (scrollLeft < 10 && this.config.pixelsPerTimeStep > 0) {
                   setBlinkAnimation(this.overlayG, true); this.signaturesBlinking = true;

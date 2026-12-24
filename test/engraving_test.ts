@@ -18,7 +18,7 @@
  */
 
 import * as test from 'tape';
-import { accidental, octaveDots, tieShape, underlineY } from '../src/engraving';
+import { accidental, octaveDots, splitKey, tieShape, underlineY } from '../src/engraving';
 
 const near = (a: number, b: number) => Math.abs(a - b) < 0.02;
 
@@ -55,5 +55,14 @@ test('engraving: signs for sharp and flat only', (t) => {
   t.equal(accidental(0), null);
   t.ok(accidental(1) && accidental(2));
   t.equal(accidental(3), null);
+  t.end();
+});
+
+test('engraving: a key caption and the sign after its letter', (t) => {
+  t.deepEqual(splitKey('1=C'), { text: '1=C', sign: 0 });
+  t.deepEqual(splitKey('6=Bb'), { text: '6=B', sign: 2 });
+  t.deepEqual(splitKey('1=F#'), { text: '1=F', sign: 1 });
+  t.deepEqual(splitKey('1=E\u266d'), { text: '1=E', sign: 2 });
+  t.deepEqual(splitKey('b'), { text: 'b', sign: 0 }, 'anything else is left as it is');
   t.end();
 });

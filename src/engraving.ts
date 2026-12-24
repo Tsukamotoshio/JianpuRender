@@ -29,6 +29,8 @@ export const DIGIT_WIDTH = 1.223;
 
 /** Barline: thickness, and how far it reaches above and below the middle (`bar-extent`). */
 export const BAR_WIDTH = 0.19;
+/** The final barline, in thin barlines: a thin one, a gap of 1.6, a thick one of 3.16. */
+export const FINAL_BAR_WIDTH = 5.76;
 export const BAR_HALF = 2;
 /** The line down the left of a system, and a volta bracket (`thickness` 1.6). */
 export const THIN_LINE = 0.16;
@@ -145,3 +147,22 @@ export const HAIRPIN_MARK_GAP = 1;
 /** Between a hairpin and a barline above it; and where it ends before one, from the barline (`to-barline`). */
 export const HAIRPIN_BAR_PADDING = 0.46;
 export const HAIRPIN_TO_BAR = 0.815;
+
+/**
+ * What stands before the first line, from the left edge of its staff: the time
+ * signature, a digit for each figure stacked above and below the middle; after
+ * it the first note, further when an accidental or a `|:` comes first. The key
+ * is centred on that left edge, the metronome mark starts where the time
+ * signature does, below the key.
+ */
+export const TIME = { x: 1, size: 4, after: 2, toAccidental: 1.3, toRepeat: 1, repeatToNote: 1.3, repeatToAccidental: 0.6 };
+export const TEMPO = { size: 2.2, y: -2.48, text: 1.77, headX: 0.58, headY: -2.96, stemX: 1.1, stemTop: -5.62 };
+/** `below` and `above` are what a sign after the key's letter adds, by accidental(): it hangs lower, and is taller. */
+export const KEY = { size: 2.773, y: -2.52, yOverTempo: -6.11, cap: 2, signGap: [0, 0.59, 0.74], signScale: 2,
+                     below: [0, 1.9, 0.73], above: [0, 1.87, 1.06] };
+
+/** A key caption (`1=C`, `6=Bb`) as its text and the accidental after it, as accidental() counts them. */
+export function splitKey(caption: string): { text: string; sign: number } {
+  const m = /^(.+?=\s*[A-G])([#\u266f]|b|\u266d)$/.exec(caption);
+  return m ? { text: m[1], sign: /[#\u266f]/.test(m[2]) ? 1 : 2 } : { text: caption, sign: 0 };
+}

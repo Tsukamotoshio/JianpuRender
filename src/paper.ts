@@ -37,9 +37,9 @@ const BOTTOM = PAGE_HEIGHT - 6 * MM;
 /** How far LilyPond squeezes a page's systems together rather than turn the page. */
 const SQUEEZE = 3.2;
 
-/** Centre of the first staff on the first page: lower for each line of text that stands above it. */
-export function firstStaffY(title: boolean, composer: boolean, tempo: boolean): number {
-  return (composer ? 18.4 : title ? 15.2 : 8.8) + (tempo ? 3.6 : 0);
+/** Centre of the first staff on the first page: lower for each line of text that stands above it, `mark` more for a tall one. */
+export function firstStaffY(title: boolean, composer: boolean, tempo: boolean, mark = 0): number {
+  return (composer ? 18.4 : title ? 15.2 : 8.8) + (tempo ? 3.6 : 0) + mark;
 }
 
 /**
