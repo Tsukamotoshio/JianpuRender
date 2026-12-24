@@ -19,20 +19,23 @@ import {
   COMPOSER_Y, PAGE_GAP, PAGE_HEIGHT, PAGE_MARGIN, PAGE_NUMBER_Y, STAFF_PITCH, SystemBox, TITLE_Y, firstStaffY, paginate,
 } from './paper';
 import {
+  ACCIDENTAL_Y, AUGMENTATION_DOT, BAR_HALF, BAR_WIDTH, DASH, DIGIT_BASELINE, DIGIT_WIDTH, DYNAMIC, DYNAMIC_PADDING,
+  HAIRPIN_BAR_PADDING, HAIRPIN_HALF, HAIRPIN_MARK_GAP, HAIRPIN_STROKE, HAIRPIN_TO_BAR, THIN_LINE, TIE_STROKE, TIE_X, UNDERLINE_WIDTH, accidental, octaveDots, tieShape, underlineY,
+} from './engraving';
+import {
   LINE_STROKE_WIDTH, COMPACT_SPACING_FACTOR, UNDERLINE_SPACING_FACTOR,
   OCTAVE_DOT_OFFSET_FACTOR, DOT_SIZE_FACTOR, AUGMENTATION_DASH_FACTOR,
   FONT_SIZE_MULTIPLIER, SMALL_FONT_SIZE_MULTIPLIER, DURATION_LINE_SCALES,
   DYNAMIC_Y_FACTOR, DYNAMIC_FONT_SIZE_MULTIPLIER,
   HAIRPIN_HEIGHT_FACTOR, HAIRPIN_GAP_FACTOR,
   LYRIC_OFFSET_FACTOR, WORD_GAP, HYPHEN_GAP, VERSE_PITCH, STANZA_PADDING, LYRIC_LINE_GAP, LYRIC_ASCENT,
-  HANZI_ASCENT,
-  MIDDLE_TO_BASELINE
+  HANZI_ASCENT
 } from './render_constants';
 
 import { BarShape, RepeatBar, RepeatIndex, barShape } from './repeats';
 import {
   SVGNS, drawSVGPath, drawSVGText, createSVGGroupChild, setBlinkAnimation,
-  setStroke, highlightElement, resetElementHighlight, measureSVGTextWidth, shapeBox
+  setStroke, highlightElement, resetElementHighlight, measureSVGTextWidth
 } from './svg_tools';
 
 import  {
@@ -195,7 +198,7 @@ interface MeasureFrame {
   /** Its lyrics, placed once every line is settled (see placeLyrics()). */
   syllables: DrawnSyllable[];
   /** What is drawn below its digits, for the lyrics to clear: moves with the block that starts at `at`. */
-  under: Array<{ x0: number; x1: number; bottom: number; at: number; el?: SVGElement }>;
+  under: Array<{ x0: number; x1: number; bottom: number; at: number; el?: SVGTextElement }>;
 }
 
 /**
@@ -230,7 +233,7 @@ interface LineInfo {
   /** How far the line's first note is moved right for a syllable reaching left of it (see spaceSyllables). */
   lead: number;
   /** The hairpin pieces drawn on it, in line coordinates. */
-  hairpins: Array<{ x0: number; x1: number }>;
+  hairpins: Array<{ x0: number; x1: number; y: number; open: [number, number]; el: SVGPathElement }>;
 }
 
 /** Internal structure to track visual elements tied together (e.g., across blocks). */
@@ -239,6 +242,8 @@ interface LinkedSVGDetails {
   g: SVGGElement;
   /** x position at the rightmost edge of the note number/dots/dashes (for tie start). */
   xNoteRight: number;
+  /** Fork: x position of its left edge, which LilyPond's ties are measured from. */
+  xNoteLeft: number;
   /** y position of the note number baseline (for tie vertical placement). */
   yNoteBaseline: number;
   /** Fork: the measure the note was drawn in while wrapping (null on one line); xNoteRight is relative to it. */
@@ -257,6 +262,7 @@ interface PendingTie {
   from: LinkedSVGDetails;
   toG: SVGGElement;
   toX: number;
+  octave: number;   // the notes' octave dots, which it runs above
   toAt: number;
   to: MeasureFrame;
 }
@@ -329,6 +335,7 @@ export class JianpuSVGRender {
   private measure: MeasureFrame | null = null;   // the measure being drawn, while wrapping
   private blockAt = 0;                           // where the block being drawn starts in it
   private staffSpace = 0;                        // LilyPond's unit, in px, while wrapping (see spacing())
+  private mostLines = 0;                         // the most underlines any note of the part has
   private shortestQ = 0.75;                      // the piece's common shortest duration, in quarters
   private nextOverhang = 0;                      // how far the next note's accidental reaches left of it
   private pendingTies: PendingTie[] = [];
@@ -812,11 +819,67 @@ export class JianpuSVGRender {
     return this.measure ? 1 : (DURATION_LINE_SCALES.get(lines) ?? 1);
   }
 
+  /** Fork: y of a digit, and which line of it that is: its baseline while wrapping. */
+  private digitY(): number { return this.measure ? DIGIT_BASELINE * this.staffSpace : 0; }
+  private digitAnchor(): string { return this.measure ? 'alphabetic' : 'middle'; }
+
+  /** Fork: underlines, in px: the first one's y, the distance to the next, and their thickness. */
+  private underline(): { first: number; pitch: number; width: number } {
+    if (this.wraps()) {
+      const ss = this.staffSpace;
+      return { first: underlineY(1) * ss, pitch: (underlineY(2) - underlineY(1)) * ss, width: UNDERLINE_WIDTH * ss };
+    }
+    const pitch = this.config.noteHeight * UNDERLINE_SPACING_FACTOR;
+    return { first: pitch * 2.5, pitch, width: LINE_STROKE_WIDTH };
+  }
+
+  /** Fork: size of a dynamic mark, in px. */
+  private dynamicFontSize(): number {
+    return this.wraps() ? DYNAMIC.size * this.staffSpace : this.config.noteHeight * DYNAMIC_FONT_SIZE_MULTIPLIER;
+  }
+
+  /** Fork: while wrapping, the dash that lengthens a note, in place of a digit at `x`. Returns a digit's width. */
+  private drawDash(container: SVGGElement, x: number): number {
+    const ss = this.staffSpace;
+    const dash = drawSVGPath(container, augmentationDashPath, x + DASH.x * ss, DASH.y * ss, DASH.width * ss / 50, 1);
+    setStroke(dash, this.config.noteColor, DASH.thickness * ss);
+    return DIGIT_WIDTH * ss;
+  }
+
+  /** Fork: while wrapping, a dot of `diameter` staff spaces centred on (x, y), in px. */
+  private drawDot(container: SVGGElement, x: number, y: number, diameter: number): SVGPathElement {
+    const scale = diameter * this.staffSpace / 30;
+    return drawSVGPath(container, dotPath, x, y - 15 * scale, scale, scale);   // dotPath hangs from its top
+  }
+
+  /** Fork: while wrapping, a block's augmentation dots, its digit at `x`. Returns their right edge. */
+  private drawAugmentationDots(container: SVGGElement, x: number, count: number): number {
+    const ss = this.staffSpace;
+    for (let i = 0; i < count; i++) {
+      this.drawDot(container, x + (AUGMENTATION_DOT.x + i * AUGMENTATION_DOT.pitch) * ss, 0, AUGMENTATION_DOT.diameter)
+        .setAttribute('data-mark', 'dot');
+    }
+    return x + (AUGMENTATION_DOT.x + (count - 1) * AUGMENTATION_DOT.pitch + AUGMENTATION_DOT.diameter / 2) * ss;
+  }
+
+  /** Fork: while wrapping, the underlines a block's low octave dots must clear (see octaveDots()). */
+  private linesAbove(block: JianpuBlock): number {
+    const own = block.durationLines ?? 0;
+    if (own === 0) return 0;
+    const group = this.beamGroupByBlock.get(block);
+    return Math.max(own, Math.min(2, this.mostLines), ...(group ? group.blocks.map((b) => b.durationLines ?? 0) : []));
+  }
+
   /** Fork: a barline centred on x, drawn into `container`. */
   private drawBarLine(container: SVGGElement, x: number): SVGPathElement {
     const bar = drawSVGPath(container, barPath, x, 0, 1, this.barScaleY()); // Scale bar path (height 100)
-    setStroke(bar, this.config.noteColor, LINE_STROKE_WIDTH);
+    setStroke(bar, this.config.noteColor, this.barWidth());
     return bar;
+  }
+
+  /** Fork: how thick a barline is: LilyPond's when wrapping, else 1 px. */
+  private barWidth(): number {
+    return this.wraps() ? BAR_WIDTH * this.staffSpace : LINE_STROKE_WIDTH;
   }
 
   /**
@@ -824,13 +887,12 @@ export class JianpuSVGRender {
    * its thick line's right edge where an ordinary barline centred on x would
    * end. As LilyPond draws it: the thick line about 3.2 times the thin one,
    * and 1.6 thin lines apart (PDF: 0.95 and 2.99 pt, centres 3.46 pt apart).
-   * Ours keep the width the ordinary barline has, 1 px at any size, so the
-   * ratios are kept rather than LilyPond's staff-space sizes.
    */
   private drawFinalBarLine(container: SVGGElement, x: number): void {
-    const thick = LINE_STROKE_WIDTH * 3.16;
-    const thickX = x + LINE_STROKE_WIDTH / 2 - thick / 2;
-    const thinX = thickX - thick / 2 - LINE_STROKE_WIDTH * 1.6 - LINE_STROKE_WIDTH / 2;
+    const thinWidth = this.barWidth();
+    const thick = thinWidth * 3.16;
+    const thickX = x + thinWidth / 2 - thick / 2;
+    const thinX = thickX - thick / 2 - thinWidth * 1.6 - thinWidth / 2;
     const thin = this.drawBarLine(container, thinX);
     thin.setAttribute('data-bar', 'final-thin');
     const bar = this.drawBarLine(container, thickX);
@@ -859,8 +921,8 @@ export class JianpuSVGRender {
     const measure = m.number - 1;
     const end = this.repeats.endsAt(measure);
     m.closeLeft = left;
-    m.closeWidth = end ? barShape('end', this.staffSpace, LINE_STROKE_WIDTH).width : LINE_STROKE_WIDTH;
-    const x = left + m.closeWidth - LINE_STROKE_WIDTH / 2;
+    m.closeWidth = end ? barShape('end', this.staffSpace, this.barWidth()).width : this.barWidth();
+    const x = left + m.closeWidth - this.barWidth() / 2;
     if (end || this.repeats.joinsNext(measure)) m.closingBarX = x;
     else {
       m.closingBar = this.drawBarLine(m.g, x);
@@ -868,19 +930,19 @@ export class JianpuSVGRender {
     }
     const mid = this.repeats.between(measure);
     if (!mid && this.repeats.joinsNext(measure)) return 0;
-    return (mid ? barShape(mid, this.staffSpace, LINE_STROKE_WIDTH).width : m.closeWidth) + this.staffSpace * 0.9;
+    return (mid ? barShape(mid, this.staffSpace, this.barWidth()).width : m.closeWidth) + this.staffSpace * 0.9;
   }
 
   /** Fork: how far the first note of a line that starts with `m` moves right for a `|:` before it. */
   private openingLead(m: MeasureFrame | undefined): number {
     if (!m || !this.repeats.startsAt(m.number - 1)) return 0;
-    const width = barShape('start', this.staffSpace, LINE_STROKE_WIDTH).width;
+    const width = barShape('start', this.staffSpace, this.barWidth()).width;
     return Math.max(0, width + this.staffSpace * 0.9 + m.clear - 2 * this.staffSpace);
   }
 
   /** Fork: a repeat barline with its left edge at `left`, in `container`. */
   private drawRepeatBar(container: SVGGElement, bar: RepeatBar, left: number): BarShape {
-    const shape = barShape(bar, this.staffSpace, LINE_STROKE_WIDTH);
+    const shape = barShape(bar, this.staffSpace, this.barWidth());
     const g = createSVGGroupChild(container);
     g.setAttribute('data-repeat', bar);
     for (const piece of shape.pieces) {
@@ -933,7 +995,7 @@ export class JianpuSVGRender {
         opens.push(m.offset + left + shape.openAt);
       } else {
         // With no barline to meet, a bracket stands clear of the note that follows.
-        const at = m.offset + left + (this.repeats.joinsNext(measureOf(i)) ? -0.78 * this.staffSpace : LINE_STROKE_WIDTH / 2);
+        const at = m.offset + left + (this.repeats.joinsNext(measureOf(i)) ? -0.78 * this.staffSpace : this.barWidth() / 2);
         closes.push(at);
         opens.push(at);
       }
@@ -961,7 +1023,7 @@ export class JianpuSVGRender {
       const bracket = document.createElementNS(SVGNS, 'path');
       bracket.setAttribute('d', `M ${opens[from]} ${y + (first ? 2 * ss : 0)} V ${y} H ${closes[to]}`
         + (hook ? ` V ${y + 2 * ss}` : ''));
-      setStroke(bracket, this.config.noteColor, LINE_STROKE_WIDTH);
+      setStroke(bracket, this.config.noteColor, THIN_LINE * ss);
       bracket.setAttribute('fill', 'none');
       g.appendChild(bracket);
       if (first) {
@@ -981,6 +1043,7 @@ export class JianpuSVGRender {
 
   /** Fork: the vertical scale of a barline's path. */
   private barScaleY(): number {
+    if (this.wraps()) return 2 * BAR_HALF * this.staffSpace / PATH_SCALE;
     // Adjust bar height based on estimated content height or fixed value
     const barHeight = this.config.noteHeight * 2; // Example height
     return barHeight / PATH_SCALE;
@@ -994,22 +1057,20 @@ export class JianpuSVGRender {
   }
 
   /**
-   * Fork: a tie arc in `g` reaching from `left` to `right` (g's coordinates)
-   * and no further. The inline ties are placed by a start point the arc then
-   * overhangs on both sides -- tiePath runs from x = -13 to 90 and is scaled
-   * by 1.3 * width / 100, so 0.169 of the width before it and 1.17 after --
-   * which on a stretched line carried a long tie from a line's first note out
-   * past the left edge. LilyPond's tie runs from one note to the next.
+   * Fork: a tie in `g` from `left` to `right` (g's coordinates), as LilyPond
+   * shapes it (see tieShape()). Returns its highest point; null when there is
+   * no room for one.
    */
-  private drawTieSpan(g: SVGGElement, left: number, right: number): SVGPathElement | null {
-    const before = 13 * 1.3 / 100;
-    const after = 90 * 1.3 / 100;
-    const width = (right - left) / (before + after);
-    if (width > 1) {
-      return drawSVGPath(g, tiePath, left + before * width, -this.config.noteHeight * 1.2,
-                         width / PATH_SCALE * 1.3, (this.config.noteHeight / PATH_SCALE) * 1.6);
-    }
-    return null;
+  private drawTieSpan(g: SVGGElement, left: number, right: number, octave: number): number | null {
+    if (right - left <= 1) return null;
+    const ss = this.staffSpace;
+    const { d, top } = tieShape((right - left) / ss, octave, ss);
+    const tie = drawSVGPath(g, d, left, 0, 1, 1);
+    tie.setAttribute('fill', this.config.noteColor);
+    setStroke(tie, this.config.noteColor, TIE_STROKE * ss);
+    tie.setAttribute('stroke-linejoin', 'round');
+    tie.setAttribute('data-tie', '');
+    return top * ss;
   }
 
   /** Fork: a new, empty line of the wrapped score. */
@@ -1029,7 +1090,7 @@ export class JianpuSVGRender {
     // line -1 until placed: justifying the line before must not take it (or what ends in it) for its own.
     this.measure = { g, number: Math.floor(block.measureNumber + 1e-6), line: -1, offset: 0, width: 0,
                      blocks: [], shiftStart: 0, bars: [], beams: [], syllables: [], under: [],
-                     closeLeft: 0, closeWidth: LINE_STROKE_WIDTH, clear: this.clearance(block) };
+                     closeLeft: 0, closeWidth: this.barWidth(), clear: this.clearance(block) };
   }
 
   /**
@@ -1054,7 +1115,7 @@ export class JianpuSVGRender {
   private placeMeasure(m: MeasureFrame, width: number): void {
     let line = this.lines[this.lines.length - 1];
     // It fits if its closing barline does; the space after that only matters mid-line.
-    const end = m.closingBarX !== undefined ? m.closingBarX + LINE_STROKE_WIDTH / 2 : width;
+    const end = m.closingBarX !== undefined ? m.closingBarX + this.barWidth() / 2 : width;
     m.width = width;
     if (line.measures.length > 0
         && line.x + end + this.spaceLyrics([...line.measures, m]).widening > this.config.lineWidth) {
@@ -1125,7 +1186,7 @@ export class JianpuSVGRender {
     const line = this.lines[k];
     const last = line.measures[line.measures.length - 1];
     const natural = last.offset + (last.closingBarX ?? last.width);
-    const target = this.config.lineWidth - LINE_STROKE_WIDTH;
+    const target = this.config.lineWidth - this.barWidth() / 2;
     const barSpring = this.staffSpace * 0.45;
     const bars = line.measures.length - 1;
     const springs = line.measures.map((m) => m.blocks);
@@ -1139,7 +1200,7 @@ export class JianpuSVGRender {
     });
     line.shift = (m: MeasureFrame, x: number) =>
       m.blocks.reduce((sum, b) => (b.x < x - 1e-6 ? sum + springGrowth(b, force) : sum), m.shiftStart);
-    line.end = natural + line.lead + lineGrowth(springs, force, barSpring, bars);
+    line.end = natural + line.lead + lineGrowth(springs, force, barSpring, bars) + this.barWidth() / 2;
     this.applyLine(k);
   }
 
@@ -1214,6 +1275,7 @@ export class JianpuSVGRender {
       return false;
     }
     const staffSpace = live[0].staffSpace;
+    const barWidth = live[0].barWidth();
     const lineStartX = Math.max(...live.map((r) => r.lineStartX));
     live.forEach((r) => {
       r.unplaced = [];
@@ -1246,8 +1308,8 @@ export class JianpuSVGRender {
       const columns = measureColumns(blocks, length, shortest, staffSpace);
       const xs = [0];
       for (const s of columns.springs) xs.push(xs[xs.length - 1] + Math.max(s.ideal, s.min));
-      const closeWidth = Math.max(LINE_STROKE_WIDTH, ...frames.map((f) => (f ? f.m.closeWidth : 0)));
-      const closeX = xs[xs.length - 1] + closeWidth - LINE_STROKE_WIDTH / 2;
+      const closeWidth = Math.max(barWidth, ...frames.map((f) => (f ? f.m.closeWidth : 0)));
+      const closeX = xs[xs.length - 1] + closeWidth - barWidth / 2;
       const after = Math.max(...frames.map((f) => (f ? f.width - (f.m.closingBarX ?? f.width) : 0)));
       // Every part's syllables, each on the shared column its note starts at.
       const syllables: Syllable[] = [];
@@ -1279,7 +1341,7 @@ export class JianpuSVGRender {
     for (const m of measures) {
       const line = lines[lines.length - 1];
       if (line.length > 0
-          && x + m.closeX + LINE_STROKE_WIDTH / 2 + spaceLyrics([...line, m]).widening > lineWidth) {
+          && x + m.closeX + barWidth / 2 + spaceLyrics([...line, m]).widening > lineWidth) {
         lines.push([]);
         x = lineStartX;
       }
@@ -1297,7 +1359,7 @@ export class JianpuSVGRender {
       const bars = line.length - 1;
       const springs = line.map((m) => m.columns.springs);
       const onlyLine = lines.length === 1;
-      const force = onlyLine ? 0 : lineForce(springs, lineWidth - LINE_STROKE_WIDTH - natural, barSpring, bars);
+      const force = onlyLine ? 0 : lineForce(springs, lineWidth - barWidth / 2 - natural, barSpring, bars);
       const end = natural + lineGrowth(springs, force, barSpring, bars);
       let before = lead;
       // How far each column, and the closing barline, of each measure has moved.
@@ -1520,7 +1582,7 @@ export class JianpuSVGRender {
     // 系统起始竖线画在最上面那个声部里；它的坐标从自己的 musicTop() 算起
     const top = parts[0];
     const last = parts.length - 1;
-    const half = noteHeight;   // a barline is 2 noteHeights tall, centred on the digits (see barScaleY())
+    const half = BAR_HALF * top.staffSpace;
     for (let k = 0; k < lineCount; k++) {
       const y0 = at[0][k];
       const y1 = at[last][k];
@@ -1528,7 +1590,7 @@ export class JianpuSVGRender {
       const x = top.staffStartX();
       const bar = document.createElementNS(SVGNS, 'path');
       bar.setAttribute('d', `M ${x} ${y0 - half - top.musicTop()} V ${y1 + half - top.musicTop()}`);
-      setStroke(bar, top.config.noteColor, LINE_STROKE_WIDTH);
+      setStroke(bar, top.config.noteColor, THIN_LINE * top.staffSpace);
       bar.setAttribute('data-system-start', `${k}`);
       top.musicG.appendChild(bar);
       top.reachDown(y1 - top.musicTop(), { top: -half, bottom: half });
@@ -1543,11 +1605,11 @@ export class JianpuSVGRender {
    * the next; a hairpin as a piece on each line, its ends as open as
    * LilyPond's are (see below).
    */
-  private settle(k: number): SVGPathElement[] {
+  private settle(k: number): number[] {
     // A piece carried over from the line before starts where LilyPond's staff does:
     // the bar number's right edge (see drawBarNumber).
     const lineStart = this.staffStartX();
-    const incoming: SVGPathElement[] = [];
+    const incoming: number[] = [];   // the tops of the ties that come in from the line before
     // Where measure-relative x, moving with the block that starts at `at`, now is on its line.
     const onLine = (m: MeasureFrame, x: number, at: number) => m.offset + x + this.lines[m.line].shift!(m, at);
     this.pendingTies = this.pendingTies.filter((t) => {
@@ -1558,11 +1620,12 @@ export class JianpuSVGRender {
       const fromOrigin = onLine(a, 0, t.from.at);
       const toOrigin = onLine(t.to, 0, t.toAt);
       if (a.line === k) {
-        this.drawTieSpan(t.from.g, t.from.xNoteRight, toOrigin + t.toX - fromOrigin);
+        this.drawTieSpan(t.from.g, t.from.xNoteLeft + TIE_X * this.staffSpace, toOrigin + t.toX - fromOrigin, t.octave);
       } else {
-        this.drawTieSpan(t.from.g, t.from.xNoteRight, this.lines[a.line].end! - 1 - fromOrigin);
-        const arc = this.drawTieSpan(t.toG, lineStart - toOrigin, t.toX);
-        if (arc) incoming.push(arc);
+        this.drawTieSpan(t.from.g, t.from.xNoteLeft + TIE_X * this.staffSpace, this.lines[a.line].end! - 1 - fromOrigin,
+                         t.octave);
+        const arc = this.drawTieSpan(t.toG, lineStart - toOrigin, t.toX, t.octave);
+        if (arc !== null) incoming.push(arc);
       }
       return false;
     });
@@ -1574,12 +1637,18 @@ export class JianpuSVGRender {
       const xFrom = onLine(h.from, h.xFrom, h.fromAt);
       const xTo = onLine(h.to, h.xTo, h.toAt);
       const pieces: Array<[number, number, number]> = [];   // line, from x, to x
-      if (h.from.line === k) {
-        pieces.push([k, xFrom, xTo]);
-      } else {
-        pieces.push([h.from.line, xFrom, lineEnd(h.from.line)]);
-        for (let j = h.from.line + 1; j < k; j++) pieces.push([j, lineStart, lineEnd(j)]);
-        pieces.push([k, lineStart, xTo]);
+      // One that closes on a measure's first note ends before the barline there (LilyPond's
+      // `to-barline`), so at the end of the line before when that measure starts a line.
+      const before = this.lines[k].measures[this.lines[k].measures.indexOf(h.to) - 1];
+      const toBar = h.from !== h.to && h.toAt <= h.to.blocks[0].x + 1e-6;
+      const last = toBar && !before ? k - 1 : k;
+      let end = xTo;
+      if (toBar) {
+        end = (before ? onLine(before, before.closeLeft, before.closingBarX ?? before.closeLeft)
+                      : this.lines[last].end! - this.barWidth()) - HAIRPIN_TO_BAR * this.staffSpace;
+      }
+      for (let j = h.from.line; j <= last; j++) {
+        pieces.push([j, j === h.from.line ? xFrom : lineStart, j === last ? end : lineEnd(j)]);
       }
       // How far each piece is open at its ends is fixed, not shared out by length
       // (lily/hairpin.cc): a crescendo carried on to the next line ends 2/3 open and
@@ -1590,9 +1659,8 @@ export class JianpuSVGRender {
         const openings: [number, number] = h.direction === '>'
           ? [first ? 1 : 2 / 3, last ? 0 : 1 / 3]
           : [first ? 0 : 1 / 3, last ? 1 : 2 / 3];
-        this.drawHairpin({ direction: h.direction, xFrom: x0 }, x1, this.lines[j].g,
-                         pieces.length > 1 ? openings : undefined);
-        this.lines[j].hairpins.push({ x0, x1 });
+        const el = this.drawHairpin({ direction: h.direction, xFrom: x0 }, x1, this.lines[j].g, openings);
+        if (el) this.lines[j].hairpins.push({ x0, x1, y: 0, open: openings, el });
       });
       return false;
     });
@@ -1641,33 +1709,18 @@ export class JianpuSVGRender {
    * edge, its baseline 0.693 digit sizes above the digits' (PDF: 7.6 pt over
    * 11 pt digits) -- about level with the digits' tops. A tie coming in from
    * the line before starts right where the number ends; LilyPond then lifts
-   * the number to sit at the arc's top (PDF: its baseline 0.15 staff spaces
-   * below the arc's top, where it would otherwise cut through the arc).
-   * Digits here sit on the middle of their em box (dominant-baseline middle),
-   * whose baseline is about 0.26 em lower; the number is placed the same way,
-   * so only the difference in size enters.
+   * the number to stand on the arc's top, where it would otherwise cut through
+   * the arc.
    */
-  private drawBarNumber(k: number, incoming: SVGPathElement[]): void {
+  private drawBarNumber(k: number, incoming: number[]): void {
     const line = this.lines[k];
     if (k === 0 || !line.measures.length || !this.barNumbers) return;
     const n = printedBarNumber(line.measures[0].number, !!this.jianpuInfo.anacrusis)
       - this.repeats.joinedBefore(line.measures[0].number - 1);
     const size = this.barNumberFontSize();
-    const middleToBaseline = MIDDLE_TO_BASELINE;
-    const nf = this.numberFontSize;
-    let y = nf * middleToBaseline - nf * 0.693 - size * middleToBaseline;
-    for (const arc of incoming) {
-      let top: number;
-      try {
-        const box = shapeBox(arc);
-        // the arc's own transform: translate(x, y) scale(sx, sy), y and sy as drawTieSpan gives them
-        top = -this.config.noteHeight * 1.2 + box.y * (this.config.noteHeight / PATH_SCALE) * 1.6;
-      } catch (e) {
-        continue;   // not rendered
-      }
-      y = Math.min(y, top + 0.15 * this.staffSpace - size * middleToBaseline);
-    }
-    const text = drawSVGText(line.g, `${n}`, this.staffStartX(), y, `${size}px`, 'normal', 'end', 'middle',
+    let y = DIGIT_BASELINE * this.staffSpace - this.numberFontSize * 0.693;
+    for (const top of incoming) y = Math.min(y, top - 0.03 * this.staffSpace);
+    const text = drawSVGText(line.g, `${n}`, this.staffStartX(), y, `${size}px`, 'normal', 'end', 'alphabetic',
                              this.config.noteColor, 1, this.config.textFontFamily);
     text.setAttribute('data-bar-number', `${n}`);
   }
@@ -1848,6 +1901,10 @@ export class JianpuSVGRender {
             // whose staff space is 5 pt; ours are numberFontSize px.
             this.staffSpace = this.numberFontSize * 5 / 11;
             this.shortestQ = this.commonShortest();
+            this.mostLines = 0;
+            this.jianpuModel.jianpuBlockMap.forEach((b) => {
+                this.mostLines = Math.max(this.mostLines, b.durationLines ?? 0);
+            });
             this.repeats = new RepeatIndex(this.jianpuInfo.repeats);
             if (!this.lines.length) this.lineStartX = this.barNumberGutter();
         }
@@ -1940,7 +1997,7 @@ export class JianpuSVGRender {
             // could not fit on a line of its own. A line ends at its last barline --
             // the room after it belongs to the next measure, which is on the next line.
             contentWidth = this.lines.reduce(
-                (w, line) => Math.max(w, (line.end ?? line.x) + LINE_STROKE_WIDTH), this.layoutWidth);
+                (w, line) => Math.max(w, line.end ?? line.x), this.layoutWidth);
         }
 
         // Track vertical bounds once for the whole music group, rather than
@@ -2136,8 +2193,8 @@ export class JianpuSVGRender {
         // --- 更新结束小节线判断
         const isFinalBlock = this.jianpuModel.isLastMeasureAtQ(block.start + block.length);
         if (isFinalBlock) {
-            const barX = x + blockWidth + (this.measure ? LINE_STROKE_WIDTH / 2 : 0);
-            let barWidth = LINE_STROKE_WIDTH;
+            let barWidth = this.barWidth();
+            const barX = x + blockWidth + (this.measure ? barWidth / 2 : 0);
             if (this.measure && this.repeats.endsAt(this.measure.number - 1)) {
                 barWidth = this.closeMeasure(this.measure, x + blockWidth);   // fork: the score ends in `:|.`
             } else if (this.measure) this.drawFinalBarLine(this.target(), barX);   // fork: wrapped, as the PDF ends
@@ -2190,8 +2247,15 @@ private drawNotes(
         // --- Accidental ---
         if (note.accidental !== 0) {
             const accText = ACCIDENTAL_TEXT[note.accidental];
+            const sign = this.measure ? accidental(note.accidental) : null;
+            if (sign) {   // fork: wrapping -- a sign of LilyPond's size and place
+                const ss = this.staffSpace;
+                const el = drawSVGPath(noteG, sign.d, noteStartX + sign.x * ss, ACCIDENTAL_Y * ss, ss, ss);
+                el.setAttribute('fill', this.config.noteColor);
+                el.setAttribute('fill-rule', note.accidental === 2 ? 'evenodd' : 'nonzero');
+                el.setAttribute('data-accidental', `${note.accidental}`);
             // Position accidental slightly before the number
-            drawSVGText(noteG, accText, noteStartX + noteSpacing, 0, SMALL_FONT_SIZE, 'normal', 'end', 'text-top', this.config.noteColor, 1, this.config.fontFamily);
+            } else             drawSVGText(noteG, accText, noteStartX + noteSpacing, 0, SMALL_FONT_SIZE, 'normal', 'end', 'text-top', this.config.noteColor, 1, this.config.fontFamily);
             // We don't advance noteStartX here, accidental sits to the left
             // We do need its width to potentially adjust overall block spacing later if needed.
             //let accWidth = acc.getBBox().width;
@@ -2200,7 +2264,10 @@ private drawNotes(
 
         let noteWidth = 0;
         // 如果 augmentationDash 为 true 则画 '-'，否则画音符数字
-        if (augmentationDash) {
+        if (augmentationDash && this.measure) {   // fork
+           noteWidth = this.drawDash(noteG, noteStartX);
+           noteEndX = noteStartX + noteWidth;
+        } else if (augmentationDash) {
            // Let's assume AUGMENTATION_DASH_FACTOR determines the width relative to noteHeight
            // Make sure AUGMENTATION_DASH_FACTOR is defined and provides a sensible width multiplier (e.g., 0.5, 1.0)
            const dashWidth = this.config.noteHeight * AUGMENTATION_DASH_FACTOR; // Desired visual length
@@ -2224,7 +2291,7 @@ private drawNotes(
         } else {
 
             const numText = `${note.jianpuNumber}`;
-            const num = drawSVGText(noteG, numText, noteStartX, 0, FONT_SIZE, 'normal', 'start', 'middle', this.config.noteColor, 1, this.config.digitFontFamily);
+            const num = drawSVGText(noteG, numText, noteStartX, this.digitY(), FONT_SIZE, 'normal', 'start', this.digitAnchor(), this.config.noteColor, 1, this.config.digitFontFamily);
             noteWidth = measureSVGTextWidth(num, numText, FONT_SIZE);
             noteEndX = noteStartX + noteWidth; // Number defines the main body width for now
           
@@ -2233,7 +2300,12 @@ private drawNotes(
 
         // --- Octave Dots ---
 
-        if (note.octaveDot !== 0 && augmentationDash === false) {
+        if (note.octaveDot !== 0 && !augmentationDash && this.measure) {   // fork
+            const dots = octaveDots(note.octaveDot, this.linesAbove(block));
+            for (const y of dots.y) {
+                this.drawDot(noteG, noteStartX + dots.x * this.staffSpace, y * this.staffSpace, dots.diameter);
+            }
+        } else if (note.octaveDot !== 0 && augmentationDash === false) {
             const dotSize = this.config.noteHeight * DOT_SIZE_FACTOR;
             const dotScale = dotSize / (PATH_SCALE * 0.15);
             const dotX = noteStartX + noteWidth / 2;
@@ -2256,14 +2328,14 @@ private drawNotes(
         if (beamGroup) {
             this.recordBeamAnchorAndMaybeDraw(beamGroup, block, noteStartX, noteWidth);
         } else if (durationLines > 0) {
-            const lineYOffset = this.config.noteHeight * UNDERLINE_SPACING_FACTOR * 2.5;
-            const lineSpacing = this.config.noteHeight * UNDERLINE_SPACING_FACTOR;
+            const lineYOffset = this.underline().first;
+            const lineSpacing = this.underline().pitch;
             const lineWidthScale = noteWidth / PATH_SCALE * this.loneUnderlineScale(durationLines);
 
             for (let lineIndex = 0; lineIndex < durationLines; lineIndex++) {
                 const yPosition = lineYOffset + lineIndex * lineSpacing;
                 const durationLine = drawSVGPath(noteG, underlinePath, noteStartX, yPosition, lineWidthScale, 1);
-                setStroke(durationLine, this.config.noteColor, LINE_STROKE_WIDTH);
+                setStroke(durationLine, this.config.noteColor, this.underline().width);
             }
         }
 
@@ -2271,7 +2343,9 @@ private drawNotes(
         // --- Augmentation Dots ---
          let augmentationX = noteEndX + noteSpacing; // Position after the number
 
-         if (augmentationDots > 0) { // Dots only if no dash
+         if (augmentationDots > 0 && this.measure) {   // fork
+            noteEndX = this.drawAugmentationDots(noteG, noteStartX, augmentationDots);
+         } else if (augmentationDots > 0) { // Dots only if no dash
             const dotSize = this.config.noteHeight * DOT_SIZE_FACTOR;
             const dotScale = dotSize / (PATH_SCALE * 0.15);
              for (let i = 0; i < augmentationDots; i++) {
@@ -2292,11 +2366,12 @@ private drawNotes(
         // its mark with it, and so that a deleted note cannot leave one behind.
         let markEl: SVGTextElement | null = null;
         if (note.dynamic) {
-            const dynamicFontSize = `${this.config.noteHeight * DYNAMIC_FONT_SIZE_MULTIPLIER}px`;
+            const dynamicFontSize = `${this.dynamicFontSize()}px`;
             const markX = noteStartX + noteWidth / 2;
             const mark = drawSVGText(
                 noteG, note.dynamic, markX, this.config.noteHeight * DYNAMIC_Y_FACTOR,
-                dynamicFontSize, 'bold', 'middle', 'hanging', this.config.noteColor);
+                dynamicFontSize, 'bold', 'middle', 'hanging', this.config.noteColor, 1,
+                this.measure ? this.config.textFontFamily : undefined);
             mark.setAttributeNS(null, 'font-style', 'italic');
             mark.setAttributeNS(null, 'data-dynamic', note.dynamic);
             // Widen the note's footprint by half the overhang on the right:
@@ -2318,7 +2393,8 @@ private drawNotes(
         // no wedge at all. Closing first and opening second is what gives a
         // note that both ends one hairpin and starts another the right shape.
         if (this.openHairpin && (note.hairpinEnd || note.dynamic)) {
-            const xTo = noteStartX - this.config.noteHeight * HAIRPIN_GAP_FACTOR;
+            // Fork: while wrapping, a hairpin reaches over the notes at its ends, as LilyPond's does.
+            const xTo = this.measure ? noteStartX + noteWidth : noteStartX - this.config.noteHeight * HAIRPIN_GAP_FACTOR;
             const open = this.openHairpin;
             if (this.measure && open.frame) {   // fork: wrapping -- drawn once its line is justified
                 this.pendingHairpins.push({ direction: open.direction, xFrom: open.xFrom, fromAt: open.at,
@@ -2331,7 +2407,7 @@ private drawNotes(
         if (note.hairpinStart) {
             this.openHairpin = {
                 direction: note.hairpinStart,
-                xFrom: noteEndX + this.config.noteHeight * HAIRPIN_GAP_FACTOR,
+                xFrom: this.measure ? noteStartX : noteEndX + this.config.noteHeight * HAIRPIN_GAP_FACTOR,
                 markEl,
                 frame: this.measure,
                 at: this.blockAt,
@@ -2371,7 +2447,7 @@ private drawNotes(
         const noteLogicalEndPositionX = noteEndX;
         if (note.tiedTo && !augmentationDash) {
             // 存储当前note信息，等待后续绘制
-            linkedNoteMap.set(note, { g: noteG, xNoteRight: noteLogicalEndPositionX, yNoteBaseline: 0,
+            linkedNoteMap.set(note, { g: noteG, xNoteRight: noteLogicalEndPositionX, xNoteLeft: noteStartX, yNoteBaseline: 0,
                                       frame: this.measure, at: this.blockAt });
         } else if (note.tiedFrom) {
             // 递归查找链接的第一个note
@@ -2398,7 +2474,8 @@ private drawNotes(
 
                 if (this.measure) {
                     // Fork: wrapping -- drawn once the line it ends on is justified.
-                    this.pendingTies.push({ from: prevLink, toG: noteG, toX: tieEndX, toAt: this.blockAt,
+                    this.pendingTies.push({ from: prevLink, toG: noteG, octave: note.octaveDot,
+                                            toX: augmentationDash ? tieEndX : noteStartX + TIE_X * this.staffSpace, toAt: this.blockAt,
                                             to: this.measure });
                 } else if (tieWidth > 1) {
                     // 从第一个note到当前note绘制tie
@@ -2430,7 +2507,7 @@ private drawNotes(
                 const tieWidth = (noteStartX - noteSpacing) - tieStartX;
                 if (this.measure) {
                     // Fork: wrapping -- drawn once the line it ends on is justified.
-                    this.pendingTies.push({ from: prevLink, toG: noteG, toX: noteStartX - noteSpacing,
+                    this.pendingTies.push({ from: prevLink, toG: noteG, octave: note.octaveDot, toX: noteStartX + TIE_X * this.staffSpace,
                                             toAt: this.blockAt, to: this.measure });
                 } else if (tieWidth > 1) {
                     drawSVGPath(prevLink.g, tiePath,
@@ -2443,7 +2520,7 @@ private drawNotes(
             }
         }
         if (note.writtenTieTo) {
-            linkedNoteMap.set(note, { g: noteG, xNoteRight: noteEndX, yNoteBaseline: 0,
+            linkedNoteMap.set(note, { g: noteG, xNoteRight: noteEndX, xNoteLeft: noteStartX, yNoteBaseline: 0,
                                       frame: this.measure, at: this.blockAt });
         }
 
@@ -2503,26 +2580,105 @@ private recordUnder(
     block: JianpuBlock, x: number, width: number, lowDots: number, mark: SVGTextElement | null
 ): void {
     const m = this.measure!;
-    const nh = this.config.noteHeight;
     const lines = block.durationLines ?? 0;
-    let bottom = this.numberFontSize * MIDDLE_TO_BASELINE;
-    if (lines > 0) bottom = nh * UNDERLINE_SPACING_FACTOR * (1.5 + lines) + LINE_STROKE_WIDTH / 2;
+    const ss = this.staffSpace;
+    let bottom = DIGIT_BASELINE * ss;
+    if (lines > 0) bottom = (underlineY(lines) + UNDERLINE_WIDTH / 2) * ss;
     if (lowDots > 0) {
-        const dot = nh * DOT_SIZE_FACTOR;
-        bottom = Math.max(bottom, nh * OCTAVE_DOT_OFFSET_FACTOR * 0.6 + (lowDots - 1) * dot * 2.8 + dot);
+        const dots = octaveDots(-lowDots, this.linesAbove(block));
+        bottom = Math.max(bottom, (dots.y[dots.y.length - 1] + dots.diameter / 2) * ss);
     }
     m.under.push({ x0: x, x1: x + width, bottom, at: this.blockAt });
     if (mark) {
-        const size = nh * DYNAMIC_FONT_SIZE_MULTIPLIER;
+        const size = this.dynamicFontSize();
         const half = measureSVGTextWidth(mark, mark.textContent ?? '', `${size}px`) / 2;
-        m.under.push({ x0: x + width / 2 - half, x1: x + width / 2 + half, bottom: nh * DYNAMIC_Y_FACTOR + size,
-                       at: this.blockAt, el: mark });
+        m.under.push({ x0: x + width / 2 - half, x1: x + width / 2 + half, bottom: 0,
+                       at: this.blockAt, el: mark });   // how low it reaches: placeDynamics()
     }
 }
 
 /** Fork: whether line `k` has lyrics below it. */
 private sings(k: number): boolean {
     return !!this.lines[k] && this.lines[k].measures.some((m) => m.syllables.length > 0);
+}
+
+/**
+ * Fork: puts each line's dynamics and hairpins on one row, their middles
+ * level, as close below the notes as what hangs there lets the closest of
+ * them be. LilyPond does the same for each run of them that belongs together;
+ * one row for the whole line keeps the marks as easy to read across. Where two
+ * marks leave no room between them, the hairpin is left out, as in the PDF.
+ */
+private placeDynamics(): void {
+    const ss = this.staffSpace;
+    for (const line of this.lines) {
+        const onLine = (m: MeasureFrame, x: number, at: number) => m.offset + x + line.shift!(m, at);
+        const notes: Array<{ x0: number; x1: number; bottom: number }> = [];
+        const marks: Array<{ el: SVGTextElement; x0: number; x1: number; u: { bottom: number } }> = [];
+        for (const m of line.measures) {
+            for (const u of m.under) {
+                const x0 = onLine(m, u.x0, u.at);
+                const x1 = onLine(m, u.x1, u.at);
+                if (!u.el) notes.push({ x0, x1, bottom: u.bottom });
+                else if (u.el.parentNode) marks.push({ el: u.el, x0, x1, u });
+            }
+        }
+        if (!marks.length && !line.hairpins.length) continue;
+        // A mark is wider than its digit: a hairpin that starts or ends at one stands clear of it.
+        for (const h of line.hairpins) {
+            const middle = (h.x0 + h.x1) / 2;
+            const gap = HAIRPIN_MARK_GAP * ss;
+            for (const mark of marks) {
+                if (mark.x1 + gap <= h.x0 || mark.x0 - gap >= h.x1) continue;
+                if (mark.x0 + mark.x1 < 2 * middle) h.x0 = mark.x1 + gap;
+                else h.x1 = mark.x0 - gap;
+            }
+        }
+        line.hairpins = line.hairpins.filter((h) => {
+            const room = h.x1 - h.x0 > 0.3 * ss;
+            if (!room) h.el.remove();
+            return room;
+        });
+        // half open, `padding` below the lowest of what it passes at x0..x1
+        const below = (h: { x0: number; x1: number; open: [number, number] }, bottom: number, padding: number,
+                       x0: number, x1: number) => {
+            const openAt = (x: number) => h.open[0]
+                + (h.open[1] - h.open[0]) * Math.min(1, Math.max(0, (x - h.x0) / (h.x1 - h.x0)));
+            return bottom + (padding + Math.max(openAt(x0), openAt(x1)) * HAIRPIN_HALF + HAIRPIN_STROKE / 2) * ss;
+        };
+        let y = 0;
+        for (const m of line.measures) {
+            for (const bar of m.bars) {
+                const x = onLine(m, bar.x, bar.at ?? bar.x);
+                for (const h of line.hairpins) {
+                    if (h.x0 < x && x < h.x1) y = Math.max(y, below(h, BAR_HALF * ss, HAIRPIN_BAR_PADDING, x, x));
+                }
+            }
+        }
+        for (const n of notes) {
+            for (const mark of marks) {
+                if (mark.x0 >= n.x1 || mark.x1 <= n.x0) continue;
+                const ascent = /f/.test(mark.el.textContent ?? '') ? DYNAMIC.tallAscent : DYNAMIC.ascent;
+                y = Math.max(y, n.bottom + (DYNAMIC_PADDING + ascent - DYNAMIC.baseline) * ss);
+            }
+            for (const h of line.hairpins) {
+                if (h.x0 >= n.x1 || h.x1 <= n.x0) continue;
+                y = Math.max(y, below(h, n.bottom, DYNAMIC_PADDING, n.x0, n.x1));
+            }
+        }
+        for (const mark of marks) {
+            mark.el.setAttribute('dominant-baseline', 'alphabetic');
+            mark.el.setAttribute('y', `${y + DYNAMIC.baseline * ss}`);
+            mark.u.bottom = y + (DYNAMIC.baseline + DYNAMIC.descent) * ss;
+        }
+        for (const h of line.hairpins) {
+            h.y = y;
+            const [a, b] = h.open.map((o) => o * HAIRPIN_HALF * ss);
+            const width = Math.max(0, h.x1 - h.x0);
+            h.el.setAttribute('d', `M ${width},${-b} L 0,${-a} M 0,${a} L ${width},${b}`);
+            h.el.setAttribute('transform', `translate(${h.x0}, ${y}) scale(1, 1)`);
+        }
+    }
 }
 
 /**
@@ -2540,6 +2696,7 @@ private sings(k: number): boolean {
  * further down (its `basic-distance` 5.5), an effect of filling the page.
  */
 private placeLyrics(): void {
+    this.placeDynamics();
     if (!this.wraps() || !this.lines.some((_, k) => this.sings(k))) return;
     const ss = this.staffSpace;
     const baselines: Array<Map<number, number>> = [];
@@ -2555,11 +2712,7 @@ private placeLyrics(): void {
         groups[k] = g;
         const onLine = (m: MeasureFrame, x: number, at: number) => m.offset + x + line.shift!(m, at);
         const under: Array<{ x0: number; x1: number; bottom: number }> = [];
-        const nh = this.config.noteHeight;
-        for (const h of line.hairpins) {
-            under.push({ ...h, bottom: nh * (DYNAMIC_Y_FACTOR
-                + (DYNAMIC_FONT_SIZE_MULTIPLIER + HAIRPIN_HEIGHT_FACTOR) / 2) });
-        }
+        for (const h of line.hairpins) under.push({ x0: h.x0, x1: h.x1, bottom: h.y + HAIRPIN_HALF * ss });
         for (const m of line.measures) {
             for (const u of m.under) {
                 if (u.el && !u.el.parentNode) continue;   // a mark dropped with its open hairpin
@@ -2567,12 +2720,12 @@ private placeLyrics(): void {
             }
             for (const bar of m.bars) {
                 const x = onLine(m, bar.x, bar.at ?? bar.x);
-                under.push({ x0: x - LINE_STROKE_WIDTH, x1: x + LINE_STROKE_WIDTH, bottom: nh });   // see barScaleY()
+                under.push({ x0: x - this.barWidth(), x1: x + this.barWidth(), bottom: BAR_HALF * ss });
             }
             for (const { anchors } of m.beams) {
                 const last = anchors[anchors.length - 1];
                 under.push({ x0: onLine(m, anchors[0].x, anchors[0].at), x1: onLine(m, last.x + last.width, last.at),
-                             bottom: nh * UNDERLINE_SPACING_FACTOR * 2.5 + LINE_STROKE_WIDTH / 2 });
+                             bottom: (underlineY(1) + UNDERLINE_WIDTH / 2) * ss });
             }
         }
         const placed: Array<{ s: DrawnSyllable; x: number }> = [];
@@ -2664,24 +2817,29 @@ private drawHairpin(
     xTo: number,
     container: SVGGElement = this.target(),
     openings?: [number, number]
-): void {
+): SVGPathElement | null {
     const width = xTo - open.xFrom;
     if (width <= 1) {
-        return;   // the two notes are touching: there is no room for a wedge
+        return null;   // the two notes are touching: there is no room for a wedge
     }
     const height = this.config.noteHeight * HAIRPIN_HEIGHT_FACTOR;
     const yMid = this.config.noteHeight
         * (DYNAMIC_Y_FACTOR + DYNAMIC_FONT_SIZE_MULTIPLIER / 2);
-    let path = open.direction === '>' ? decrescendoPath : crescendoPath;
+    const path = open.direction === '>' ? decrescendoPath : crescendoPath;
     if (openings) {
-        const [a, b] = openings;
-        path = `M 100,${-50 * b} L 0,${-50 * a} M 0,${50 * a} L 100,${50 * b}`;
+        // Fork: wrapping. placeDynamics() gives it its shape, in px so that nothing scales the lines' thickness.
+        const el = drawSVGPath(container, '', open.xFrom, 0, 1, 1);
+        setStroke(el, this.config.noteColor, HAIRPIN_STROKE * this.staffSpace);
+        el.setAttribute('fill', 'none');
+        el.setAttribute('data-hairpin', open.direction);
+        return el;
     }
     const wedge = drawSVGPath(container, path, open.xFrom, yMid,
         width / PATH_SCALE, height / PATH_SCALE);
     setStroke(wedge, this.config.noteColor, LINE_STROKE_WIDTH);
     wedge.setAttributeNS(null, 'fill', 'none');   // two lines, not a triangle
     wedge.setAttributeNS(null, 'data-hairpin', open.direction);
+    return wedge;
 }
 
 /**
@@ -2744,15 +2902,15 @@ private recordBeamAnchorAndMaybeDraw(
 private drawBeamGroup(
     group: BeamGroup, anchors: Array<{ x: number; width: number }>, container: SVGGElement = this.target()
 ): void {
-    const lineYOffset = this.config.noteHeight * UNDERLINE_SPACING_FACTOR * 2.5;
-    const lineSpacing = this.config.noteHeight * UNDERLINE_SPACING_FACTOR;
-    const hookLength = this.estimatedNoteWidth * 0.6;
+    const lineYOffset = this.underline().first;
+    const lineSpacing = this.underline().pitch;
+    const hookLength = this.wraps() ? DIGIT_WIDTH * this.staffSpace : this.estimatedNoteWidth * 0.6;
 
     const drawSegment = (level: number, xStart: number, xEnd: number) => {
         const yPosition = lineYOffset + (level - 1) * lineSpacing;
         const widthScale = (xEnd - xStart) / PATH_SCALE;
         const line = drawSVGPath(container, underlinePath, xStart, yPosition, widthScale, 1);
-        setStroke(line, this.config.noteColor, LINE_STROKE_WIDTH);
+        setStroke(line, this.config.noteColor, this.underline().width);
     };
 
     const nBeams = group.blocks.map((b) => b.durationLines ?? 0);
@@ -2798,13 +2956,15 @@ private drawRest(block: JianpuBlock, x: number, blockGroup: SVGGElement): number
     // Fork: a block that is the `-` lengthening a rest (`0 - -` in a written
     // score) is drawn as that dash, the same dash a sustained note gets.
     let restWidth: number;
-    if (block.augmentationDash) {
+    if (block.augmentationDash && this.measure) {
+        restWidth = this.drawDash(blockGroup, currentX);   // fork
+    } else if (block.augmentationDash) {
         restWidth = this.config.noteHeight * AUGMENTATION_DASH_FACTOR;
         const dash = drawSVGPath(blockGroup, augmentationDashPath, currentX, 0, restWidth / 50, 1);
         setStroke(dash, this.config.noteColor, LINE_STROKE_WIDTH);
     } else {
         const restSymbol = '0';
-        const restText = drawSVGText(blockGroup, restSymbol, currentX, 0, FONT_SIZE, 'normal', 'start', 'middle', this.config.noteColor, 1, this.config.digitFontFamily);
+        const restText = drawSVGText(blockGroup, restSymbol, currentX, this.digitY(), FONT_SIZE, 'normal', 'start', this.digitAnchor(), this.config.noteColor, 1, this.config.digitFontFamily);
         restWidth = measureSVGTextWidth(restText, restSymbol, FONT_SIZE);
     }
     if (this.measure) this.recordUnder(block, x, restWidth, 0, null);   // Fork: a syllable may reach under a rest
@@ -2817,21 +2977,23 @@ private drawRest(block: JianpuBlock, x: number, blockGroup: SVGGElement): number
     if (beamGroup) {
         this.recordBeamAnchorAndMaybeDraw(beamGroup, block, currentX, restWidth);
     } else if (durationLines > 0) {
-        const lineYOffset = this.config.noteHeight * UNDERLINE_SPACING_FACTOR * 2.5;
-        const lineSpacing = this.config.noteHeight * UNDERLINE_SPACING_FACTOR;
+        const lineYOffset = this.underline().first;
+        const lineSpacing = this.underline().pitch;
         const lineWidthScale = restWidth / PATH_SCALE * this.loneUnderlineScale(durationLines);
         
         for (let lineIndex = 0; lineIndex < durationLines; lineIndex++) {
             const yPosition = lineYOffset + lineIndex * lineSpacing;
             const durationLine = drawSVGPath(blockGroup, underlinePath, currentX, yPosition, lineWidthScale, 1);
-            setStroke(durationLine, this.config.noteColor, LINE_STROKE_WIDTH);
+            setStroke(durationLine, this.config.noteColor, this.underline().width);
         }
     }
 
     // --- Augmentation Dots ---
     let augmentationX = noteEndX + noteSpacing; // Position after the number
 
-    if (augmentationDots > 0) { // Dots only if no dash
+    if (augmentationDots > 0 && this.measure) {   // fork
+        noteEndX = this.drawAugmentationDots(blockGroup, currentX, augmentationDots);
+    } else if (augmentationDots > 0) { // Dots only if no dash
         const dotSize = this.config.noteHeight * DOT_SIZE_FACTOR;
         const dotScale = dotSize / (PATH_SCALE * 0.15);
         for (let i = 0; i < augmentationDots; i++) {

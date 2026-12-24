@@ -60,11 +60,12 @@ function pageTop(s: SystemBox): number {
  * With lyrics LilyPond goes by the outlines and keeps 5 between them, whether
  * or not this line is sung. An outline is not a box: what rises above the bar
  * numbers (3 above the centre) hardly ever meets what hangs lowest, and the
- * box of a line of text is about 1 taller than its letters. Fitted to the
+ * box of a line of text is about 1 taller than its letters. Nor do octave dots
+ * hang wide enough to push the next line down. Fitted to the
  * corpus, within about 1 per line.
  */
 function pitch(a: SystemBox, b: SystemBox): number {
-  const usual = a.lyrics ? a.bottom + 3 + (a.sung ? 3.7 : 4.7) : a.span + SYSTEM_PITCH;
+  const usual = a.lyrics ? (a.sung ? a.bottom + 6.53 : Math.max(9.45, a.bottom + 6.7)) : a.span + SYSTEM_PITCH;
   return Math.max(usual, a.bottom - b.top + PADDING);
 }
 

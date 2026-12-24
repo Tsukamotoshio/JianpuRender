@@ -89,9 +89,6 @@ export const LYRIC_ASCENT = 0.74;
 /** The same for a syllable with a Chinese character in it: those fill the em box */
 export const HANZI_ASCENT = 0.88;
 
-/** How far below the middle of a digit's em box (dominant-baseline middle) its baseline is, in em */
-export const MIDDLE_TO_BASELINE = 0.26;
-
 
 export const DURATION_LINE_SCALES = new Map<number, number>([
     [1, 1.78],
