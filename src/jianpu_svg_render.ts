@@ -97,6 +97,14 @@ export interface JianpuSVGRenderConfig {
   scrollType?: ScrollType;
   /** Font family for rendering numbers and text. */
   fontFamily?: string;
+  /** Fork: font family of the digits, rests included; fontFamily when not given. Must be loaded before drawing. */
+  digitFontFamily?: string;
+  /**
+   * Fork: font family of the lettering LilyPond sets in its roman face -- key
+   * and tempo marks, bar and page numbers, lyrics, volta numbers; fontFamily
+   * when not given. Must be loaded before drawing.
+   */
+  textFontFamily?: string;
   /** Explicitly set the width of the SVG container */
   width?: number;
    /** Explicitly set the height of the SVG container */
@@ -430,6 +438,8 @@ export class JianpuSVGRender {
       defaultKey: config.defaultKey ?? 0, // Default to C Major
       scrollType: config.scrollType ?? ScrollType.PAGE,
       fontFamily: config.fontFamily ?? 'sans-serif',
+      digitFontFamily: config.digitFontFamily ?? config.fontFamily ?? 'sans-serif',
+      textFontFamily: config.textFontFamily ?? config.fontFamily ?? 'sans-serif',
       width: config.width ?? 0, // Auto-width by default
       height: config.height ?? 0, // Auto-height by default
       showBarNumbers: config.showBarNumbers ?? false,
@@ -956,7 +966,7 @@ export class JianpuSVGRender {
       g.appendChild(bracket);
       if (first) {
         drawSVGText(g, volta.label, opens[from] + 0.92 * ss, y + 1.78 * ss, `${1.75 * ss}px`, 'bold', 'start',
-                    'alphabetic', this.config.noteColor, 1, this.config.fontFamily);
+                    'alphabetic', this.config.noteColor, 1, this.config.textFontFamily);
       }
       // Below the signature row, which sits above the first line (see musicTop()).
       if (k === 0) this.topRoom = Math.max(this.topRoom, 0.45 * this.config.noteHeight - y - 2.2 * this.config.noteHeight);
@@ -1432,7 +1442,7 @@ export class JianpuSVGRender {
       const left = page % 2 === 1;
       const number = drawSVGText(sheets, String(page + 1), left ? PAGE_MARGIN * ss : this.config.lineWidth,
         y + PAGE_NUMBER_Y * ss, `${this.numberFontSize}px`, 'normal', left ? 'start' : 'end', 'alphabetic',
-        this.config.noteColor, 1, this.config.fontFamily);
+        this.config.noteColor, 1, this.config.textFontFamily);
       number.setAttribute('data-page-number', String(page + 1));
     }
   }
@@ -1608,7 +1618,7 @@ export class JianpuSVGRender {
     this.jianpuModel.jianpuBlockMap.forEach((b) => { last = Math.max(last, Math.floor(b.measureNumber + 1e-6)); });
     const widest = String(printedBarNumber(last, !!this.jianpuInfo.anacrusis));
     const probe = drawSVGText(this.musicG, widest, 0, 0, `${this.barNumberFontSize()}px`, 'normal', 'end',
-                              'middle', this.config.noteColor, 1, this.config.fontFamily);
+                              'middle', this.config.noteColor, 1, this.config.textFontFamily);
     let width = 0;
     try {
       width = measureSVGTextWidth(probe, widest, `${this.barNumberFontSize()}px`);
@@ -1658,7 +1668,7 @@ export class JianpuSVGRender {
       y = Math.min(y, top + 0.15 * this.staffSpace - size * middleToBaseline);
     }
     const text = drawSVGText(line.g, `${n}`, this.staffStartX(), y, `${size}px`, 'normal', 'end', 'middle',
-                             this.config.noteColor, 1, this.config.fontFamily);
+                             this.config.noteColor, 1, this.config.textFontFamily);
     text.setAttribute('data-bar-number', `${n}`);
   }
 
@@ -2046,7 +2056,7 @@ export class JianpuSVGRender {
                'middle',
                this.config.noteColor,
                1,
-               this.config.fontFamily
+               this.config.textFontFamily
            );
        }
 
@@ -2214,7 +2224,7 @@ private drawNotes(
         } else {
 
             const numText = `${note.jianpuNumber}`;
-            const num = drawSVGText(noteG, numText, noteStartX, 0, FONT_SIZE, 'normal', 'start', 'middle', this.config.noteColor, 1, this.config.fontFamily);
+            const num = drawSVGText(noteG, numText, noteStartX, 0, FONT_SIZE, 'normal', 'start', 'middle', this.config.noteColor, 1, this.config.digitFontFamily);
             noteWidth = measureSVGTextWidth(num, numText, FONT_SIZE);
             noteEndX = noteStartX + noteWidth; // Number defines the main body width for now
           
@@ -2344,7 +2354,7 @@ private drawNotes(
         } else if (note.lyric && !note.tiedFrom) {
             const lyricY = this.config.noteHeight * LYRIC_OFFSET_FACTOR;
             const lyricCenterX = noteStartX + noteWidth / 2;
-            const lyricText = drawSVGText(noteG, note.lyric, lyricCenterX, lyricY, SMALL_FONT_SIZE, 'normal', 'middle', 'middle', this.config.noteColor, 1, this.config.fontFamily);
+            const lyricText = drawSVGText(noteG, note.lyric, lyricCenterX, lyricY, SMALL_FONT_SIZE, 'normal', 'middle', 'middle', this.config.noteColor, 1, this.config.textFontFamily);
             // A lyric can be wider than its note: widen the note's right edge
             // so the following note is spaced after the lyric instead of
             // overlapping it.
@@ -2455,7 +2465,7 @@ private drawSyllables(lyrics: LyricInfo[], digitX: number, digitWidth: number): 
     const m = this.measure!;
     const measured = (text: string, size: number, weight: string) => {
         const el = drawSVGText(m.g, text, 0, 0, `${size}px`, weight, 'start', 'alphabetic',
-                               this.config.noteColor, 1, this.config.fontFamily);
+                               this.config.noteColor, 1, this.config.textFontFamily);
         let width = 0;
         try {
             width = measureSVGTextWidth(el, text, `${size}px`, weight, true);
@@ -2794,7 +2804,7 @@ private drawRest(block: JianpuBlock, x: number, blockGroup: SVGGElement): number
         setStroke(dash, this.config.noteColor, LINE_STROKE_WIDTH);
     } else {
         const restSymbol = '0';
-        const restText = drawSVGText(blockGroup, restSymbol, currentX, 0, FONT_SIZE, 'normal', 'start', 'middle', this.config.noteColor, 1, this.config.fontFamily);
+        const restText = drawSVGText(blockGroup, restSymbol, currentX, 0, FONT_SIZE, 'normal', 'start', 'middle', this.config.noteColor, 1, this.config.digitFontFamily);
         restWidth = measureSVGTextWidth(restText, restSymbol, FONT_SIZE);
     }
     if (this.measure) this.recordUnder(block, x, restWidth, 0, null);   // Fork: a syllable may reach under a rest
@@ -2864,7 +2874,7 @@ private drawRest(block: JianpuBlock, x: number, blockGroup: SVGGElement): number
            // spelling (Bb reads as A#). See KeySignatureInfo.label.
            const keyText = this.currentKeyLabel
                ?? `1=${PITCH_CLASS_NAMES[this.currentKey % 12] ?? 'C'}`;
-           const keySig = drawSVGText(container, keyText, currentX, 0, keyFontSize, 'normal', 'start', 'middle', this.config.noteColor, 1, this.config.fontFamily);
+           const keySig = drawSVGText(container, keyText, currentX, 0, keyFontSize, 'normal', 'start', 'middle', this.config.noteColor, 1, this.config.textFontFamily);
            // Fork: mark it so a host can hit-test the caption and edit in place.
            // Same idea as the stable `data-id` on note groups -- without a
            // handle these are anonymous <text> nodes and nothing can find them.
@@ -2886,7 +2896,7 @@ private drawRest(block: JianpuBlock, x: number, blockGroup: SVGGElement): number
                 'middle',  // 垂直居中
                 this.config.noteColor,
                 1,
-                this.config.fontFamily
+                this.config.textFontFamily
             );
             timeSig.setAttribute('data-signature', 'time');   // Fork: see above
             currentX += timeSig.getBBox().width + spacing;
@@ -2908,7 +2918,7 @@ private drawRest(block: JianpuBlock, x: number, blockGroup: SVGGElement): number
                 'middle',  // 垂直居中
                 this.config.noteColor,
                 1,
-                this.config.fontFamily
+                this.config.textFontFamily
             );
             currentX += tempoSig.getBBox().width + spacing;
        }
