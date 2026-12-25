@@ -20,8 +20,8 @@ import {
 } from './paper';
 import {
   FINAL_BAR_WIDTH, ACCIDENTAL_Y, AUGMENTATION_DOT, BAR_HALF, BAR_WIDTH, DASH, DIGIT_BASELINE, DIGIT_WIDTH, DYNAMIC, DYNAMIC_PADDING,
-  HAIRPIN_BAR_PADDING, HAIRPIN_HALF, HAIRPIN_MARK_GAP, HAIRPIN_STROKE, HAIRPIN_TO_BAR, KEY, TEMPO, THIN_LINE, TIE_STROKE, TIE_X, TIME, TUPLET, UNDERLINE_WIDTH, accidental, octaveDots, splitKey, tieShape,
-  tupletY, underlineY,
+  HAIRPIN_BAR_PADDING, HAIRPIN_HALF, HAIRPIN_MARK_GAP, HAIRPIN_STROKE, HAIRPIN_TO_BAR, KEY, SLUR_TO_TEMPO, TEMPO, THIN_LINE,
+  TIE_STROKE, TIE_X, TIME, TUPLET, UNDERLINE_WIDTH, accidental, dotsTop, octaveDots, splitKey, tieShape, tupletY, underlineY,
 } from './engraving';
 import {
   LINE_STROKE_WIDTH, COMPACT_SPACING_FACTOR, UNDERLINE_SPACING_FACTOR,
@@ -334,6 +334,7 @@ export class JianpuSVGRender {
   private indent = 0;                // Fork: the first line's indent, in staff spaces: config.firstIndent, or less (see fitIndent())
   private keyWidth = 0;              // Fork: how wide the key at the head of the first line is
   private tempoRight = 0;            // Fork: how far right of the staff's left edge its tempo mark reaches; 0: no mark
+  private tempoY = 0;                // Fork: the highest that mark's baseline may be for what stands under it
   // Fork: line wrapping (config.lineWidth); see MeasureFrame.
   private lines: LineInfo[] = [];
   private measure: MeasureFrame | null = null;   // the measure being drawn, while wrapping
@@ -1106,12 +1107,17 @@ export class JianpuSVGRender {
     if (right - left <= 1) return null;
     const ss = this.staffSpace;
     const { d, top } = tieShape((right - left) / ss, octave, ss);
+    this.drawCurve(g, d, left).setAttribute('data-tie', '');
+    return top * ss;
+  }
+
+  /** Fork: a curve tieShape() gave, starting at x = `left` in `g`. */
+  private drawCurve(g: SVGGElement, d: string, left: number): SVGPathElement {
     const tie = drawSVGPath(g, d, left, 0, 1, 1);
     tie.setAttribute('fill', this.config.noteColor);
-    setStroke(tie, this.config.noteColor, TIE_STROKE * ss);
+    setStroke(tie, this.config.noteColor, TIE_STROKE * this.staffSpace);
     tie.setAttribute('stroke-linejoin', 'round');
-    tie.setAttribute('data-tie', '');
-    return top * ss;
+    return tie;
   }
 
   /** Fork: a new, empty line of the wrapped score. */
@@ -1173,16 +1179,75 @@ export class JianpuSVGRender {
         this.drawBeamGroup(beam.group, beam.anchors.map((a) => ({ x: a.x + at(a.at), width: a.width })), m.g);
       }
     }
-    this.drawBarNumber(k, this.settle(k));
+    const ss = this.staffSpace;
+    this.tempoY = TEMPO.y * ss;
+    const incoming = this.settle(k);
+    incoming.push(...this.drawSlurs(k));
+    this.drawBarNumber(k, incoming);
     this.drawRepeats(k);
     this.drawTuplets(k);
+    if (this.tempoY < TEMPO.y * ss) this.placeFirstSignatures(TEMPO.y * ss - this.tempoY);
+  }
+
+  /** Fork: notes on line `k` reach up to `y` from x = `left` on: the tempo mark above the first line's stays clear. */
+  private keepTempoAbove(k: number, left: number, y: number): void {
+    if (k === 0 && left < this.staffStartX(0) + this.tempoRight) this.tempoY = Math.min(this.tempoY, y);
+  }
+
+  /**
+   * Fork: what wrapped line k has of each slur, as LilyPond draws it: like a tie,
+   * but raised where octave dots or a whole tuplet's bracket under it are in the
+   * way. Returns the tops of those that come in from the line before.
+   */
+  private drawSlurs(k: number): number[] {
+    const ss = this.staffSpace;
+    const line = this.lines[k];
+    const incoming: number[] = [];
+    const slurs = this.jianpuInfo.slurs ?? [];
+    if (!slurs.length) return incoming;
+    const at = (t: number, u: number) => Math.abs(t - u) < 1e-6;
+    const blocks = line.measures.reduce<Array<{ m: MeasureFrame; t: number; x: number; head: number; octave: number }>>(
+      (all, m) => all.concat(m.blocks.map((b) => ({ m, t: b.t, head: b.head, octave: b.octave,
+                                                    x: m.offset + b.x + line.shift!(m, b.x) }))), []);
+    for (const slur of slurs) {
+      const under = blocks.filter((b) => b.t > slur.start - 1e-6 && b.t < slur.end + 1e-6);
+      if (!under.length) continue;
+      const first = under[0];
+      const last = under[under.length - 1];
+      const begins = at(first.t, slur.start);
+      const ends = at(last.t, slur.end);
+      const left = begins ? first.x + TIE_X * ss : this.staffStartX();
+      const right = ends ? last.x + TIE_X * ss : line.end! - 1;
+      if (right - left <= 1) continue;
+      const clear = under.filter((b) => b.octave > 0 && !at(b.t, slur.start) && !at(b.t, slur.end))
+        .map((b) => ({ x: b.x / ss + TIE_X, y: dotsTop(b.octave) }));
+      for (const tuplet of this.jianpuInfo.tuplets ?? []) {
+        const inside = under.filter((b) => b.t > tuplet.start - 1e-6 && b.t < tuplet.end - 1e-6);
+        // the last note is under the slur too, unless the slur ends before it
+        if (!inside.length || tuplet.start < slur.start - 1e-6
+            || blocks.some((b) => b.t > slur.end + 1e-6 && b.t < tuplet.end - 1e-6)) continue;
+        const y = tupletY(Math.max(...inside.map((b) => b.octave)));
+        clear.push({ x: inside[0].x / ss - TUPLET.overhang, y });
+        clear.push({ x: inside[inside.length - 1].x / ss + inside[inside.length - 1].head + TUPLET.overhang, y });
+      }
+      const width = (right - left) / ss;
+      const octave = Math.max(begins ? first.octave : 0, ends ? last.octave : 0);
+      const { d, top, yAt } = tieShape(width, octave, ss,
+        clear.map((o) => ({ x: Math.max(0, Math.min(width, o.x - left / ss)), y: o.y })));
+      const curve = this.drawCurve(first.m.g, d, left - first.m.offset);
+      curve.setAttribute('data-slur', `${slur.start}`);
+      if (!begins) incoming.push(top * ss);
+      if (k === 0) this.roomAbove(-top * ss);
+      const covered = (this.staffStartX(0) + this.tempoRight - left) / ss;   // how much of it the tempo mark is over
+      this.keepTempoAbove(k, left, (yAt(Math.max(0, Math.min(width / 2, covered))) - SLUR_TO_TEMPO) * ss);
+    }
+    return incoming;
   }
 
   /** Fork: the brackets of wrapped line k's tuplets, as LilyPond draws them (see TUPLET). */
   private drawTuplets(k: number): void {
     const ss = this.staffSpace;
     const line = this.lines[k];
-    let tempoY = TEMPO.y * ss;
     for (const tuplet of this.jianpuInfo.tuplets ?? []) {
       for (const m of line.measures) {
         const inside = m.blocks.filter((b) => b.t > tuplet.start - 1e-6 && b.t < tuplet.end - 1e-6);
@@ -1204,10 +1269,9 @@ export class JianpuSVGRender {
         drawSVGText(g, `${tuplet.number}`, middle, y + TUPLET.baseline * ss, `${TUPLET.size * ss}px`, 'normal', 'middle',
                     'alphabetic', this.config.noteColor, 1, this.config.textFontFamily).setAttribute('font-style', 'italic');
         if (k === 0) this.roomAbove(-y);
-        if (k === 0 && left < this.staffStartX(0) + this.tempoRight) tempoY = Math.min(tempoY, y - TUPLET.toTempo * ss);
+        this.keepTempoAbove(k, left, y - TUPLET.toTempo * ss);
       }
     }
-    if (tempoY < TEMPO.y * ss) this.placeFirstSignatures(TEMPO.y * ss - tempoY);
   }
 
   /**

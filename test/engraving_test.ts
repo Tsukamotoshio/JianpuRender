@@ -18,7 +18,7 @@
  */
 
 import * as test from 'tape';
-import { accidental, octaveDots, splitKey, tieShape, tupletY, underlineY } from '../src/engraving';
+import { accidental, dotsTop, octaveDots, splitKey, tieShape, tupletY, underlineY } from '../src/engraving';
 
 const near = (a: number, b: number) => Math.abs(a - b) < 0.02;
 
@@ -48,6 +48,18 @@ test('engraving: a tie is as high as LilyPond draws it, and above the dots', (t)
   t.equal(top(4.02, -2), top(4.02, 0), 'dots below do not lift it');
   t.equal(tieShape(4, 0, 10).top, tieShape(4, 0, 1).top, 'in staff spaces at any scale');
   t.ok(tieShape(4, 0, 10).d.startsWith('M 0,-15.6'), 'the outline is scaled');
+  t.end();
+});
+
+test('engraving: a slur is raised over what is in its way, as in the PDF', (t) => {
+  // y of the ends, from the outline's first point
+  const ends = (width: number, octave: number, under: Array<{ x: number; y: number }>) => (
+    Number(/^M 0,(\S+)/.exec(tieShape(width, octave, 1, under).d)![1]));
+  t.ok(near(ends(5.85, 0, [{ x: 2.93, y: dotsTop(1) }]), -1.56), 'one dot fits under it');
+  t.ok(near(ends(5.85, 0, [{ x: 2.93, y: dotsTop(2) }]), -2.06), 'two do not');
+  t.ok(near(ends(4.86, 0, [{ x: 0, y: tupletY(0) }, { x: 4.86, y: tupletY(0) }]), -2.56), 'over a tuplet');
+  const { yAt, top } = tieShape(8, 0, 1);
+  t.ok(near(yAt(0), -1.56) && near(yAt(8), -1.56) && yAt(4) > top && yAt(4) - top < 0.15 && near(yAt(2), yAt(6)), 'its height at x');
   t.end();
 });
 

@@ -102,15 +102,20 @@ export function accidental(kind: number): { x: number; d: string } | null {
 }
 
 /**
- * The curve over a note held into the next measure, printed there again.
- * jianpu-ly writes it as a slur, so it is LilyPond's Slur, not its Tie: it runs
- * from above the middle of one digit to above the middle of the next.
+ * A slur, or the curve over a note held into the next measure, printed there
+ * again: jianpu-ly writes that as a slur too, so both are LilyPond's Slur. It
+ * runs from above the middle of one digit to above the middle of another.
  */
 export const TIE_X = 0.62;
 export const TIE_STROKE = 0.08;
 const TIE_HALF_THICKNESS = 0.06;
 /** Height of its ends, by the octave dots above the digits. */
 const TIE_Y = [-1.56, -2.06, -3.06];
+/** How far a slur stays above what it runs over, and the steps it is raised in until it does. */
+const SLUR_CLEAR = 0.25;
+const SLUR_STEP = 0.5;
+/** Between a slur and the baseline of a tempo mark over it. */
+export const SLUR_TO_TEMPO = 0.31;
 
 /**
  * The outline of a tie `width` long that starts at x = 0, and its highest
@@ -120,18 +125,34 @@ const TIE_Y = [-1.56, -2.06, -3.06];
  * the outline is in px, `top` in staff spaces.
  *
  * @param octave Octave dots of the notes (see NoteInfo), above when positive.
+ * @param under Points it has to clear, in staff spaces like `yAt`, its height above x.
  */
-export function tieShape(width: number, octave: number, scale: number): { d: string; top: number } {
-  const ends = TIE_Y[Math.max(0, Math.min(2, octave))];
+export function tieShape(width: number, octave: number, scale: number, under: Array<{ x: number; y: number }> = []):
+    { d: string; top: number; yAt: (x: number) => number } {
   const height = 4 / Math.PI * Math.atan(Math.PI * width * 0.25 / 4);
   const indent = width * 0.3218 / (1 + 0.0795 * width);
   const p = (x: number, y: number) => `${x * scale},${y * scale}`;
+  // How far the curve is above its ends at x: x(t) only grows, so t is found by halving.
+  const rise = (x: number) => {
+    let lo = 0;
+    let hi = 1;
+    for (let i = 0; i < 20; i++) {
+      const t = (lo + hi) / 2;
+      const at = 3 * (1 - t) * t * ((1 - t) * indent + t * (width - indent)) + t * t * t * width;
+      if (at < x) lo = t; else hi = t;
+    }
+    return 3 * lo * (1 - lo) * height;
+  };
+  const start = TIE_Y[Math.max(0, Math.min(2, octave))];
+  const lift = Math.max(0, ...under.map((o) => start - rise(o.x) - (o.y - SLUR_CLEAR)));
+  const ends = start - Math.ceil(lift / SLUR_STEP) * SLUR_STEP;
   const outer = ends - height - TIE_HALF_THICKNESS;
   const inner = ends - height + TIE_HALF_THICKNESS;
   return {
     d: `M ${p(0, ends)} C ${p(indent, outer)} ${p(width - indent, outer)} ${p(width, ends)} `
       + `C ${p(width - indent, inner)} ${p(indent, inner)} ${p(0, ends)} Z`,
     top: ends - 0.75 * (height + TIE_HALF_THICKNESS) - TIE_STROKE / 2,
+    yAt: (x) => ends - rise(x),
   };
 }
 
@@ -143,10 +164,15 @@ export function tieShape(width: number, octave: number, scale: number): { d: str
  */
 export const TUPLET = { overhang: 0.2, hook: 0.7, gapLeft: 0.88, gapRight: 1.08, size: 1.75, baseline: 0.6, toTempo: 1.12 };
 
+/** The top of the octave dots above a digit; 0, the digit's middle, when there are none. */
+export function dotsTop(octave: number): number {
+  const { y, diameter } = octaveDots(Math.max(0, octave));
+  return Math.min(0, ...y.map((dot) => dot - diameter / 2));
+}
+
 /** How high a tuplet's bracket is over notes with at most `octave` dots above them. */
 export function tupletY(octave: number): number {
-  const { y, diameter } = octaveDots(Math.max(0, octave));
-  return Math.min(-2.19, ...y.map((dot) => dot - diameter / 2 - 1.13));
+  return Math.min(-2.19, dotsTop(octave) - 1.13);
 }
 
 /** Hairpin: how far either line is from the middle where it is open, and their thickness. */

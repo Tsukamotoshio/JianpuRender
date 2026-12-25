@@ -189,6 +189,8 @@ export interface JianpuInfo {
   repeats?: RepeatMarks;
   /** Tuplets (SumisoraOMR fork addition); drawn when wrapping. */
   tuplets?: TupletInfo[];
+  /** Slurs (SumisoraOMR fork addition), from the start of one note to the start of another; drawn when wrapping. */
+  slurs?: Array<{ start: number; end: number }>;
 }
 
 /**
