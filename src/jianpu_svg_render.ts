@@ -20,7 +20,8 @@ import {
 } from './paper';
 import {
   FINAL_BAR_WIDTH, ACCIDENTAL_Y, AUGMENTATION_DOT, BAR_HALF, BAR_WIDTH, DASH, DIGIT_BASELINE, DIGIT_WIDTH, DYNAMIC, DYNAMIC_PADDING,
-  HAIRPIN_BAR_PADDING, HAIRPIN_HALF, HAIRPIN_MARK_GAP, HAIRPIN_STROKE, HAIRPIN_TO_BAR, KEY, TEMPO, THIN_LINE, TIE_STROKE, TIE_X, TIME, UNDERLINE_WIDTH, accidental, octaveDots, splitKey, tieShape, underlineY,
+  HAIRPIN_BAR_PADDING, HAIRPIN_HALF, HAIRPIN_MARK_GAP, HAIRPIN_STROKE, HAIRPIN_TO_BAR, KEY, TEMPO, THIN_LINE, TIE_STROKE, TIE_X, TIME, TUPLET, UNDERLINE_WIDTH, accidental, octaveDots, splitKey, tieShape,
+  tupletY, underlineY,
 } from './engraving';
 import {
   LINE_STROKE_WIDTH, COMPACT_SPACING_FACTOR, UNDERLINE_SPACING_FACTOR,
@@ -182,9 +183,9 @@ interface MeasureFrame {
   /**
    * Each block, where it was drawn, and what layOut() spaces it by: the least
    * room it can have, its start and length in quarters, and the width of its
-   * head (see headWidth()).
+   * head (see headWidth()). `octave`: the octave dots above it.
    */
-  blocks: Array<{ g: SVGGElement; x: number; min: number; t: number; length: number; head: number }>;
+  blocks: Array<{ g: SVGGElement; x: number; min: number; t: number; length: number; head: number; octave: number }>;
   /** `at`: where the springs that move it end, when not at `x` (the final barline's thin line). */
   bars: Array<{ el: SVGPathElement; x: number; at?: number }>;
   beams: Array<{ group: BeamGroup; anchors: Array<{ x: number; width: number; at: number }> }>;
@@ -332,6 +333,7 @@ export class JianpuSVGRender {
   private firstLead = 0;             // Fork: how much later the first line's does (indent, time signature)
   private indent = 0;                // Fork: the first line's indent, in staff spaces: config.firstIndent, or less (see fitIndent())
   private keyWidth = 0;              // Fork: how wide the key at the head of the first line is
+  private tempoRight = 0;            // Fork: how far right of the staff's left edge its tempo mark reaches; 0: no mark
   // Fork: line wrapping (config.lineWidth); see MeasureFrame.
   private lines: LineInfo[] = [];
   private measure: MeasureFrame | null = null;   // the measure being drawn, while wrapping
@@ -815,7 +817,9 @@ export class JianpuSVGRender {
     const group = this.beamGroupByBlock.get(block);
     if ((block.durationLines ?? 0) >= 1 && (!group || group.blocks[0] === block)) return 1.223;
     const dots = block.augmentationDots ?? 0;
-    const base = block.length / (dots === 1 ? 1.5 : dots === 2 ? 1.75 : 1);
+    // As written: in a tuplet the block sounds shorter than that.
+    const lines = block.durationLines ?? 0;
+    const base = lines ? 0.5 ** lines : block.length / (dots === 1 ? 1.5 : dots === 2 ? 1.75 : 1);
     if (base >= 2 - 1e-6) return 0.4;
     if (base >= 0.25 - 1e-6) return 0.8;
     return base >= 0.125 - 1e-6 ? 1.52 : 1.668;
@@ -1171,6 +1175,39 @@ export class JianpuSVGRender {
     }
     this.drawBarNumber(k, this.settle(k));
     this.drawRepeats(k);
+    this.drawTuplets(k);
+  }
+
+  /** Fork: the brackets of wrapped line k's tuplets, as LilyPond draws them (see TUPLET). */
+  private drawTuplets(k: number): void {
+    const ss = this.staffSpace;
+    const line = this.lines[k];
+    let tempoY = TEMPO.y * ss;
+    for (const tuplet of this.jianpuInfo.tuplets ?? []) {
+      for (const m of line.measures) {
+        const inside = m.blocks.filter((b) => b.t > tuplet.start - 1e-6 && b.t < tuplet.end - 1e-6);
+        if (!inside.length) continue;
+        const last = inside[inside.length - 1];
+        const at = (b: typeof last) => b.x + line.shift!(m, b.x);
+        const left = at(inside[0]) - TUPLET.overhang * ss;
+        const right = at(last) + (last.head + TUPLET.overhang) * ss;
+        const middle = (left + right) / 2;
+        const y = tupletY(Math.max(...inside.map((b) => b.octave))) * ss;
+        const g = createSVGGroupChild(m.g);
+        g.setAttribute('data-tuplet', `${tuplet.number}`);
+        const bracket = document.createElementNS(SVGNS, 'path');
+        bracket.setAttribute('d', `M ${left} ${y + TUPLET.hook * ss} V ${y} H ${middle - TUPLET.gapLeft * ss} `
+          + `M ${middle + TUPLET.gapRight * ss} ${y} H ${right} V ${y + TUPLET.hook * ss}`);
+        setStroke(bracket, this.config.noteColor, THIN_LINE * ss);
+        bracket.setAttribute('fill', 'none');
+        g.appendChild(bracket);
+        drawSVGText(g, `${tuplet.number}`, middle, y + TUPLET.baseline * ss, `${TUPLET.size * ss}px`, 'normal', 'middle',
+                    'alphabetic', this.config.noteColor, 1, this.config.textFontFamily).setAttribute('font-style', 'italic');
+        if (k === 0) this.roomAbove(-y);
+        if (k === 0 && left < this.staffStartX(0) + this.tempoRight) tempoY = Math.min(tempoY, y - TUPLET.toTempo * ss);
+      }
+    }
+    if (tempoY < TEMPO.y * ss) this.placeFirstSignatures(TEMPO.y * ss - tempoY);
   }
 
   /**
@@ -1647,6 +1684,7 @@ export class JianpuSVGRender {
     for (const r of rows) r.el.setAttribute('x', `${TIME.x * ss + (width - r.width) / 2}`);
 
     const tempo = this.drawsTempo();
+    this.tempoRight = 0;
     if (tempo) {
       const mark = createSVGGroupChild(g);
       mark.setAttribute('data-tempo', '');
@@ -1658,7 +1696,9 @@ export class JianpuSVGRender {
         + `M ${sx},${cy - 0.15 * ss} V ${top} H ${sx - 0.1 * ss} V ${cy - 0.15 * ss} Z`);
       note.setAttribute('fill', color);
       mark.appendChild(note);
-      text(mark, `= ${this.currentTempoQpm}`, x + TEMPO.text * ss, TEMPO.y * ss, TEMPO.size * ss, 'normal', this.config.textFontFamily);
+      const words = `= ${this.currentTempoQpm}`;
+      const el = text(mark, words, x + TEMPO.text * ss, TEMPO.y * ss, TEMPO.size * ss, 'normal', this.config.textFontFamily);
+      this.tempoRight = x + TEMPO.text * ss + measureSVGTextWidth(el, words, `${TEMPO.size * ss}px`);
     }
 
     const key = createSVGGroupChild(g);
@@ -1680,20 +1720,22 @@ export class JianpuSVGRender {
     this.placeFirstSignatures();
   }
 
-  /** Fork: puts the first line's signatures at its staff's left edge. */
-  private placeFirstSignatures(): void {
+  /** Fork: puts the first line's signatures at its staff's left edge, the key and tempo `lift` px higher than usual. */
+  private placeFirstSignatures(lift = 0): void {
     const g = this.musicG.querySelector(':scope > g > g[data-first-signatures]');
     const key = g?.querySelector('[data-signature="key"]');
     if (!g || !key) return;
     const left = this.staffStartX(0);
     g.setAttribute('transform', `translate(${left}, 0)`);
     // Centred on the staff's left edge, as long as that leaves it on the drawing.
-    key.setAttribute('transform', `translate(${Math.max(-this.keyWidth / 2, -left)}, 0)`);
-    this.roomAbove(((KEY.cap + KEY.below[splitKey(this.keyCaption()).sign]) - (this.drawsTempo() ? KEY.yOverTempo : KEY.y)) * this.staffSpace);
+    key.setAttribute('transform', `translate(${Math.max(-this.keyWidth / 2, -left)}, ${-lift})`);
+    g.querySelector('[data-tempo]')?.setAttribute('transform', `translate(0, ${-lift})`);
+    this.roomAbove(lift + ((KEY.cap + KEY.below[splitKey(this.keyCaption()).sign]) - (this.drawsTempo() ? KEY.yOverTempo : KEY.y)) * this.staffSpace);
   }
 
   /** Fork: a lower part of a system: the key and tempo stand once, over its top part. */
   private dropKeyAndTempo(): void {
+    this.tempoRight = 0;
     this.musicG.querySelectorAll('[data-first-signatures] > [data-signature="key"], [data-tempo]').forEach((el) => el.remove());
   }
 
@@ -2124,7 +2166,8 @@ export class JianpuSVGRender {
        const blockGroup = createSVGGroupChild(this.target(), `block-${block.start}`);
        blockGroup.setAttribute('data-block-start', `${block.start}`); // For later lookup
        if (this.measure) {   // fork: justifying the line moves the block by where it starts
-           this.measure.blocks.push({ g: blockGroup, x, min: 0, t: block.start, length: block.length, head: 0 });
+           this.measure.blocks.push({ g: blockGroup, x, min: 0, t: block.start, length: block.length, head: 0,
+                                      octave: block.written?.dash ? 0 : Math.max(0, ...block.notes.map((n) => n.octaveDot)) });
            this.blockAt = x;
        }
 

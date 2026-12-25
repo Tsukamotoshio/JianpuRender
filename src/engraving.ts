@@ -135,6 +135,20 @@ export function tieShape(width: number, octave: number, scale: number): { d: str
   };
 }
 
+/**
+ * A tuplet's bracket: how far it reaches out before its first head and after
+ * its last, how long its hooks are, and the gap its number stands in, from the
+ * bracket's middle; `size` and `baseline` (below the bracket) are the number's;
+ * `toTempo`: how far above it the baseline of a tempo mark over it is.
+ */
+export const TUPLET = { overhang: 0.2, hook: 0.7, gapLeft: 0.88, gapRight: 1.08, size: 1.75, baseline: 0.6, toTempo: 1.12 };
+
+/** How high a tuplet's bracket is over notes with at most `octave` dots above them. */
+export function tupletY(octave: number): number {
+  const { y, diameter } = octaveDots(Math.max(0, octave));
+  return Math.min(-2.19, ...y.map((dot) => dot - diameter / 2 - 1.13));
+}
+
 /** Hairpin: how far either line is from the middle where it is open, and their thickness. */
 export const HAIRPIN_HALF = 0.667;
 export const HAIRPIN_STROKE = 0.1;

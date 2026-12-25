@@ -187,6 +187,20 @@ export interface JianpuInfo {
   header?: { title?: string; composer?: string; tempo?: number };
   /** Repeat barlines and volta brackets (SumisoraOMR fork addition); drawn when wrapping. */
   repeats?: RepeatMarks;
+  /** Tuplets (SumisoraOMR fork addition); drawn when wrapping. */
+  tuplets?: TupletInfo[];
+}
+
+/**
+ * A tuplet's bracket and number (SumisoraOMR fork addition). It runs over the
+ * notes and rests from `start` up to `end`, in quarters as they sound, all in
+ * one measure. Times and lengths elsewhere are as they sound too.
+ */
+export interface TupletInfo {
+  start: number;
+  end: number;
+  /** As printed: 3 for a triplet */
+  number: number;
 }
 
 /**

@@ -18,7 +18,7 @@
  */
 
 import * as test from 'tape';
-import { accidental, octaveDots, splitKey, tieShape, underlineY } from '../src/engraving';
+import { accidental, octaveDots, splitKey, tieShape, tupletY, underlineY } from '../src/engraving';
 
 const near = (a: number, b: number) => Math.abs(a - b) < 0.02;
 
@@ -48,6 +48,11 @@ test('engraving: a tie is as high as LilyPond draws it, and above the dots', (t)
   t.equal(top(4.02, -2), top(4.02, 0), 'dots below do not lift it');
   t.equal(tieShape(4, 0, 10).top, tieShape(4, 0, 1).top, 'in staff spaces at any scale');
   t.ok(tieShape(4, 0, 10).d.startsWith('M 0,-15.6'), 'the outline is scaled');
+  t.end();
+});
+
+test('engraving: a tuplet bracket clears the octave dots, at the heights of the PDF', (t) => {
+  for (const [octave, y] of [[-1, -2.19], [0, -2.19], [1, -2.79], [2, -3.48]]) t.ok(near(tupletY(octave), y), `${octave} octaves`);
   t.end();
 });
 
