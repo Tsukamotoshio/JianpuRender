@@ -20,8 +20,9 @@ import {
 } from './paper';
 import {
   FINAL_BAR_WIDTH, ACCIDENTAL_Y, AUGMENTATION_DOT, BAR_HALF, BAR_WIDTH, DASH, DIGIT_BASELINE, DIGIT_WIDTH, DYNAMIC, DYNAMIC_PADDING,
-  HAIRPIN_BAR_PADDING, HAIRPIN_HALF, HAIRPIN_MARK_GAP, HAIRPIN_STROKE, HAIRPIN_TO_BAR, KEY, SLUR_TO_TEMPO, TEMPO, THIN_LINE,
-  TIE_STROKE, TIE_X, TIME, TUPLET, UNDERLINE_WIDTH, accidental, dotsTop, octaveDots, splitKey, tieShape, tupletY, underlineY,
+  HAIRPIN_BAR_PADDING, HAIRPIN_HALF, HAIRPIN_MARK_GAP, HAIRPIN_STROKE, HAIRPIN_TO_BAR, KEY, MARKS, MARK_TO_TEMPO, SLUR_OUTER, SLUR_TO_TEMPO, TEMPO, THIN_LINE,
+  TIE_STROKE, TIE_X, TIME, TUPLET, UNDERLINE_WIDTH, accidental, headTop, marksBase, octaveDots, splitKey, stackMarks, tieShape,
+  tupletY, underlineY,
 } from './engraving';
 import {
   LINE_STROKE_WIDTH, COMPACT_SPACING_FACTOR, UNDERLINE_SPACING_FACTOR,
@@ -183,9 +184,12 @@ interface MeasureFrame {
   /**
    * Each block, where it was drawn, and what layOut() spaces it by: the least
    * room it can have, its start and length in quarters, and the width of its
-   * head (see headWidth()). `octave`: the octave dots above it.
+   * head (see headWidth()). `octave`: the octave dots above it; `marks`: its
+   * marks (see MARKS), of which those from index `outside` on go above `over`,
+   * the slurs over it (see drawSlurs()).
    */
-  blocks: Array<{ g: SVGGElement; x: number; min: number; t: number; length: number; head: number; octave: number }>;
+  blocks: Array<{ g: SVGGElement; x: number; min: number; t: number; length: number; head: number; octave: number;
+                  marks: string[]; outside: number; over: number }>;
   /** `at`: where the springs that move it end, when not at `x` (the final barline's thin line). */
   bars: Array<{ el: SVGPathElement; x: number; at?: number }>;
   beams: Array<{ group: BeamGroup; anchors: Array<{ x: number; width: number; at: number }> }>;
@@ -242,30 +246,16 @@ interface LinkedSVGDetails {
   g: SVGGElement;
   /** x position at the rightmost edge of the note number/dots/dashes (for tie start). */
   xNoteRight: number;
-  /** Fork: x position of its left edge, which LilyPond's ties are measured from. */
-  xNoteLeft: number;
   /** y position of the note number baseline (for tie vertical placement). */
   yNoteBaseline: number;
-  /** Fork: the measure the note was drawn in while wrapping (null on one line); xNoteRight is relative to it. */
-  frame: MeasureFrame | null;
-  /** Fork: where the note's block starts in that measure -- the point it moves with when its line is justified. */
-  at: number;
 }
 
 /**
- * Fork: a tie or hairpin, while wrapping. Its two ends move by different
- * amounts when a line is justified, so it is drawn only once the line it ends
- * on is -- in one piece, or in two if a line break falls in between. `at`
- * fields are the block starts each end moves with (see LinkedSVGDetails.at).
+ * Fork: a hairpin, while wrapping. Its two ends move by different amounts
+ * when a line is justified, so it is drawn only once the line it ends on is --
+ * in one piece, or in more if line breaks fall in between. `at` fields are
+ * the block starts each end moves with.
  */
-interface PendingTie {
-  from: LinkedSVGDetails;
-  toG: SVGGElement;
-  toX: number;
-  octave: number;   // the notes' octave dots, which it runs above
-  toAt: number;
-  to: MeasureFrame;
-}
 interface PendingHairpin {
   direction: string;
   xFrom: number;
@@ -343,7 +333,8 @@ export class JianpuSVGRender {
   private mostLines = 0;                         // the most underlines any note of the part has
   private shortestQ = 0.75;                      // the piece's common shortest duration, in quarters
   private nextOverhang = 0;                      // how far the next note's accidental reaches left of it
-  private pendingTies: PendingTie[] = [];
+  /** Fork: while wrapping, the curves between tied digits, drawn as slurs are (see drawSlurs()). */
+  private ties: Array<{ start: number; end: number }> = [];
   private pendingHairpins: PendingHairpin[] = [];
   // Fork: the measures drawn in this pass, waiting to go onto lines, and how wide each is
   private unplaced: Array<{ m: MeasureFrame; width: number }> = [];
@@ -512,7 +503,7 @@ export class JianpuSVGRender {
     this.openHairpin = null;   // fork: the element it pointed at is gone too
     this.lines = [];
     this.measure = null;
-    this.pendingTies = [];
+    this.ties = [];
     this.pendingHairpins = [];
     this.unplaced = [];
     this.barNumbers = true;
@@ -1098,17 +1089,9 @@ export class JianpuSVGRender {
     if (closing) this.measure.closingBarX = x;
   }
 
-  /**
-   * Fork: a tie in `g` from `left` to `right` (g's coordinates), as LilyPond
-   * shapes it (see tieShape()). Returns its highest point; null when there is
-   * no room for one.
-   */
-  private drawTieSpan(g: SVGGElement, left: number, right: number, octave: number): number | null {
-    if (right - left <= 1) return null;
-    const ss = this.staffSpace;
-    const { d, top } = tieShape((right - left) / ss, octave, ss);
-    this.drawCurve(g, d, left).setAttribute('data-tie', '');
-    return top * ss;
+  /** Fork: a tie to draw while wrapping: one for a whole chord. */
+  private addTie(start: number, end: number): void {
+    if (!this.ties.some((t) => t.start === start && t.end === end)) this.ties.push({ start, end });
   }
 
   /** Fork: a curve tieShape() gave, starting at x = `left` in `g`. */
@@ -1163,8 +1146,8 @@ export class JianpuSVGRender {
   /**
    * Fork: moves what line `k` holds to where its line.shift puts it -- each
    * block and barline by where it starts -- and then draws what spans between
-   * blocks with the new positions: beams, and the ties and hairpins that end
-   * on this line, and the line's bar number.
+   * blocks with the new positions: beams, slurs and ties, the hairpins that
+   * end on this line, and the line's bar number.
    */
   private applyLine(k: number): void {
     const line = this.lines[k];
@@ -1181,8 +1164,9 @@ export class JianpuSVGRender {
     }
     const ss = this.staffSpace;
     this.tempoY = TEMPO.y * ss;
-    const incoming = this.settle(k);
-    incoming.push(...this.drawSlurs(k));
+    this.settle(k);
+    const incoming = this.drawSlurs(k);
+    this.drawMarks(k);
     this.drawBarNumber(k, incoming);
     this.drawRepeats(k);
     this.drawTuplets(k);
@@ -1195,20 +1179,24 @@ export class JianpuSVGRender {
   }
 
   /**
-   * Fork: what wrapped line k has of each slur, as LilyPond draws it: like a tie,
-   * but raised where octave dots or a whole tuplet's bracket under it are in the
-   * way. Returns the tops of those that come in from the line before.
+   * Fork: what wrapped line k has of each tie and slur, which LilyPond draws alike:
+   * raised where octave dots, marks or a whole tuplet's bracket under it are in the
+   * way, and under the marks that do not go below it. Returns the tops of those that
+   * come in from the line before.
    */
   private drawSlurs(k: number): number[] {
     const ss = this.staffSpace;
     const line = this.lines[k];
     const incoming: number[] = [];
-    const slurs = this.jianpuInfo.slurs ?? [];
+    const slurs = this.ties.concat(this.jianpuInfo.slurs ?? []);
     if (!slurs.length) return incoming;
     const at = (t: number, u: number) => Math.abs(t - u) < 1e-6;
-    const blocks = line.measures.reduce<Array<{ m: MeasureFrame; t: number; x: number; head: number; octave: number }>>(
-      (all, m) => all.concat(m.blocks.map((b) => ({ m, t: b.t, head: b.head, octave: b.octave,
-                                                    x: m.offset + b.x + line.shift!(m, b.x) }))), []);
+    const blocks = line.measures.reduce<Array<{ m: MeasureFrame; b: MeasureFrame['blocks'][0]; t: number; x: number; head: number;
+                                                octave: number; top: number }>>(
+      (all, m) => all.concat(m.blocks.map((b) => ({
+        m, b, t: b.t, head: b.head, octave: b.octave, x: m.offset + b.x + line.shift!(m, b.x),
+        top: headTop(b.octave, b.marks.filter((name) => MARKS[name].slur === 'over')),
+      }))), []);
     for (const slur of slurs) {
       const under = blocks.filter((b) => b.t > slur.start - 1e-6 && b.t < slur.end + 1e-6);
       if (!under.length) continue;
@@ -1219,14 +1207,16 @@ export class JianpuSVGRender {
       const left = begins ? first.x + TIE_X * ss : this.staffStartX();
       const right = ends ? last.x + TIE_X * ss : line.end! - 1;
       if (right - left <= 1) continue;
-      const clear = under.filter((b) => b.octave > 0 && !at(b.t, slur.start) && !at(b.t, slur.end))
-        .map((b) => ({ x: b.x / ss + TIE_X, y: dotsTop(b.octave) }));
+      const isEnd = (b: typeof first) => at(b.t, slur.start) || at(b.t, slur.end);
+      // its ends are above their octave dots as it is
+      const clear = under.filter((b) => (isEnd(b) ? b.top < headTop(b.octave, []) : b.top < 0))
+        .map((b) => ({ x: b.x / ss + TIE_X, y: b.top }));
       for (const tuplet of this.jianpuInfo.tuplets ?? []) {
         const inside = under.filter((b) => b.t > tuplet.start - 1e-6 && b.t < tuplet.end - 1e-6);
         // the last note is under the slur too, unless the slur ends before it
         if (!inside.length || tuplet.start < slur.start - 1e-6
             || blocks.some((b) => b.t > slur.end + 1e-6 && b.t < tuplet.end - 1e-6)) continue;
-        const y = tupletY(Math.max(...inside.map((b) => b.octave)));
+        const y = tupletY(Math.min(...inside.map((b) => b.top)));
         clear.push({ x: inside[0].x / ss - TUPLET.overhang, y });
         clear.push({ x: inside[inside.length - 1].x / ss + inside[inside.length - 1].head + TUPLET.overhang, y });
       }
@@ -1235,13 +1225,44 @@ export class JianpuSVGRender {
       const { d, top, yAt } = tieShape(width, octave, ss,
         clear.map((o) => ({ x: Math.max(0, Math.min(width, o.x - left / ss)), y: o.y })));
       const curve = this.drawCurve(first.m.g, d, left - first.m.offset);
-      curve.setAttribute('data-slur', `${slur.start}`);
+      curve.setAttribute(this.ties.indexOf(slur) < 0 ? 'data-slur' : 'data-tie', `${slur.start}`);
+      for (const { b, x } of under.filter((u) => u.b.marks.length)) {
+        const middle = (x - left) / ss + TIE_X;
+        const outside = b.marks.findIndex((name, i) => MARKS[name].slur === 'under' || (MARKS[name].slur === 'around'
+          && (at(b.t, slur.start) || at(b.t, slur.end)
+              || headTop(b.octave, b.marks.slice(0, i + 1)) < yAt(middle) + SLUR_OUTER)));
+        if (outside < 0) continue;
+        const { half } = MARKS[b.marks[outside]];
+        b.outside = Math.min(b.outside, outside);
+        b.over = Math.min(b.over, yAt(middle - half) - SLUR_OUTER, yAt(middle) - SLUR_OUTER, yAt(middle + half) - SLUR_OUTER);
+      }
       if (!begins) incoming.push(top * ss);
       if (k === 0) this.roomAbove(-top * ss);
       const covered = (this.staffStartX(0) + this.tempoRight - left) / ss;   // how much of it the tempo mark is over
-      this.keepTempoAbove(k, left, (yAt(Math.max(0, Math.min(width / 2, covered))) - SLUR_TO_TEMPO) * ss);
+      this.keepTempoAbove(k, left, (yAt(Math.min(width / 2, covered)) - SLUR_TO_TEMPO) * ss);
     }
     return incoming;
+  }
+
+  /** Fork: the marks above wrapped line k's notes, once its slurs are drawn. */
+  private drawMarks(k: number): void {
+    const ss = this.staffSpace;
+    for (const m of this.lines[k].measures) {
+      for (const b of m.blocks.filter((block) => block.marks.length)) {
+        const inside = stackMarks(b.marks.slice(0, b.outside), marksBase(b.octave));
+        const outside = stackMarks(b.marks.slice(b.outside), Math.min(b.over, inside.top));
+        inside.ys.concat(outside.ys).forEach((y, i) => {
+          const { d, stroke } = MARKS[b.marks[i]];
+          const path = drawSVGPath(b.g, d, b.x + TIE_X * ss, y * ss, ss, ss);
+          path.setAttribute('data-mark', b.marks[i]);
+          path.setAttribute('fill', stroke ? 'none' : this.config.noteColor);
+          if (stroke) setStroke(path, this.config.noteColor, stroke);
+        });
+        if (k === 0) this.roomAbove(-outside.top * ss);
+        const reach = Math.max(...b.marks.map((name) => MARKS[name].half));
+        this.keepTempoAbove(k, m.offset + b.x + this.lines[k].shift!(m, b.x) + (TIE_X - reach) * ss, (outside.top - MARK_TO_TEMPO) * ss);
+      }
+    }
   }
 
   /** Fork: the brackets of wrapped line k's tuplets, as LilyPond draws them (see TUPLET). */
@@ -1257,7 +1278,7 @@ export class JianpuSVGRender {
         const left = at(inside[0]) - TUPLET.overhang * ss;
         const right = at(last) + (last.head + TUPLET.overhang) * ss;
         const middle = (left + right) / 2;
-        const y = tupletY(Math.max(...inside.map((b) => b.octave))) * ss;
+        const y = tupletY(Math.min(...inside.map((b) => headTop(b.octave, b.marks.slice(0, b.outside))))) * ss;
         const g = createSVGGroupChild(m.g);
         g.setAttribute('data-tuplet', `${tuplet.number}`);
         const bracket = document.createElementNS(SVGNS, 'path');
@@ -1269,7 +1290,7 @@ export class JianpuSVGRender {
         drawSVGText(g, `${tuplet.number}`, middle, y + TUPLET.baseline * ss, `${TUPLET.size * ss}px`, 'normal', 'middle',
                     'alphabetic', this.config.noteColor, 1, this.config.textFontFamily).setAttribute('font-style', 'italic');
         if (k === 0) this.roomAbove(-y);
-        this.keepTempoAbove(k, left, y - TUPLET.toTempo * ss);
+        this.keepTempoAbove(k, m.offset + left, y - TUPLET.toTempo * ss);
       }
     }
   }
@@ -1642,37 +1663,17 @@ export class JianpuSVGRender {
   }
 
   /**
-   * Fork: draws the ties and hairpins that end on line `k`, now that it is
-   * justified (and so is every line before it). Where a line break falls in
-   * between, each is drawn in pieces, as LilyPond draws it: a tie as one arc
-   * running out to the end of the line and one coming in from the start of
-   * the next; a hairpin as a piece on each line, its ends as open as
-   * LilyPond's are (see below).
+   * Fork: draws the hairpins that end on line `k`, now that it is justified
+   * (and so is every line before it). Where a line break falls in between,
+   * each is drawn as LilyPond draws it: as a piece on each line, its ends as
+   * open as LilyPond's are (see below).
    */
-  private settle(k: number): number[] {
+  private settle(k: number): void {
     // A piece carried over from the line before starts where LilyPond's staff does:
     // the bar number's right edge (see drawBarNumber).
     const lineStart = this.staffStartX();
-    const incoming: number[] = [];   // the tops of the ties that come in from the line before
     // Where measure-relative x, moving with the block that starts at `at`, now is on its line.
     const onLine = (m: MeasureFrame, x: number, at: number) => m.offset + x + this.lines[m.line].shift!(m, at);
-    this.pendingTies = this.pendingTies.filter((t) => {
-      if (t.to.line !== k) return true;
-      const a = t.from.frame!;
-      // Each arc goes into its note's group, which has moved with its block: the
-      // group's own x = 0 is now at line x `origin`.
-      const fromOrigin = onLine(a, 0, t.from.at);
-      const toOrigin = onLine(t.to, 0, t.toAt);
-      if (a.line === k) {
-        this.drawTieSpan(t.from.g, t.from.xNoteLeft + TIE_X * this.staffSpace, toOrigin + t.toX - fromOrigin, t.octave);
-      } else {
-        this.drawTieSpan(t.from.g, t.from.xNoteLeft + TIE_X * this.staffSpace, this.lines[a.line].end! - 1 - fromOrigin,
-                         t.octave);
-        const arc = this.drawTieSpan(t.toG, lineStart - toOrigin, t.toX, t.octave);
-        if (arc !== null) incoming.push(arc);
-      }
-      return false;
-    });
     this.pendingHairpins = this.pendingHairpins.filter((h) => {
       if (h.to.line !== k) return true;
       // In line coordinates: a line's group is only ever moved vertically.
@@ -1708,7 +1709,6 @@ export class JianpuSVGRender {
       });
       return false;
     });
-    return incoming;
   }
 
   /** Fork: where LilyPond's staff begins on wrapped line `k`: 2 staff spaces before its first note, the first line's at the indent. */
@@ -2230,8 +2230,10 @@ export class JianpuSVGRender {
        const blockGroup = createSVGGroupChild(this.target(), `block-${block.start}`);
        blockGroup.setAttribute('data-block-start', `${block.start}`); // For later lookup
        if (this.measure) {   // fork: justifying the line moves the block by where it starts
+           const marks = (block.notes[0]?.articulations ?? []).filter((name) => MARKS[name]);
            this.measure.blocks.push({ g: blockGroup, x, min: 0, t: block.start, length: block.length, head: 0,
-                                      octave: block.written?.dash ? 0 : Math.max(0, ...block.notes.map((n) => n.octaveDot)) });
+                                      octave: block.written?.dash ? 0 : Math.max(0, ...block.notes.map((n) => n.octaveDot)),
+                                      marks, outside: marks.length, over: 0 });
            this.blockAt = x;
        }
 
@@ -2605,8 +2607,7 @@ private drawNotes(
         const noteLogicalEndPositionX = noteEndX;
         if (note.tiedTo && !augmentationDash) {
             // 存储当前note信息，等待后续绘制
-            linkedNoteMap.set(note, { g: noteG, xNoteRight: noteLogicalEndPositionX, xNoteLeft: noteStartX, yNoteBaseline: 0,
-                                      frame: this.measure, at: this.blockAt });
+            linkedNoteMap.set(note, { g: noteG, xNoteRight: noteLogicalEndPositionX, yNoteBaseline: 0 });
         } else if (note.tiedFrom) {
             // 递归查找链接的第一个note
             let firstNote = note.tiedFrom;
@@ -2631,10 +2632,8 @@ private drawNotes(
                 const tieScaleY = (this.config.noteHeight / PATH_SCALE) * 1.6;
 
                 if (this.measure) {
-                    // Fork: wrapping -- drawn once the line it ends on is justified.
-                    this.pendingTies.push({ from: prevLink, toG: noteG, octave: note.octaveDot,
-                                            toX: augmentationDash ? tieEndX : noteStartX + TIE_X * this.staffSpace, toAt: this.blockAt,
-                                            to: this.measure });
+                    // Fork: wrapping -- drawn once its line is justified.
+                    if (!augmentationDash) this.addTie(firstNote.start, block.start);
                 } else if (tieWidth > 1) {
                     // 从第一个note到当前note绘制tie
                     drawSVGPath(prevLink.g, tiePath,
@@ -2664,9 +2663,7 @@ private drawNotes(
                 const tieStartX = prevLink.xNoteRight;
                 const tieWidth = (noteStartX - noteSpacing) - tieStartX;
                 if (this.measure) {
-                    // Fork: wrapping -- drawn once the line it ends on is justified.
-                    this.pendingTies.push({ from: prevLink, toG: noteG, octave: note.octaveDot, toX: noteStartX + TIE_X * this.staffSpace,
-                                            toAt: this.blockAt, to: this.measure });
+                    this.addTie(note.writtenTieFrom.start, block.start);   // Fork: drawn once its line is justified
                 } else if (tieWidth > 1) {
                     drawSVGPath(prevLink.g, tiePath,
                                 tieStartX - (prevLink.g.getCTM()?.e ?? 0),
@@ -2678,8 +2675,7 @@ private drawNotes(
             }
         }
         if (note.writtenTieTo) {
-            linkedNoteMap.set(note, { g: noteG, xNoteRight: noteEndX, xNoteLeft: noteStartX, yNoteBaseline: 0,
-                                      frame: this.measure, at: this.blockAt });
+            linkedNoteMap.set(note, { g: noteG, xNoteRight: noteEndX, yNoteBaseline: 0 });
         }
 
          maxX = Math.max(maxX, noteEndX); // Update the overall rightmost edge relative to block start 'x'

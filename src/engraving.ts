@@ -114,6 +114,8 @@ const TIE_Y = [-1.56, -2.06, -3.06];
 /** How far a slur stays above what it runs over, and the steps it is raised in until it does. */
 const SLUR_CLEAR = 0.25;
 const SLUR_STEP = 0.5;
+/** From the middle of a slur's line, where `yAt` is, to its outer edge. */
+export const SLUR_OUTER = 0.085;
 /** Between a slur and the baseline of a tempo mark over it. */
 export const SLUR_TO_TEMPO = 0.31;
 
@@ -152,7 +154,7 @@ export function tieShape(width: number, octave: number, scale: number, under: Ar
     d: `M ${p(0, ends)} C ${p(indent, outer)} ${p(width - indent, outer)} ${p(width, ends)} `
       + `C ${p(width - indent, inner)} ${p(indent, inner)} ${p(0, ends)} Z`,
     top: ends - 0.75 * (height + TIE_HALF_THICKNESS) - TIE_STROKE / 2,
-    yAt: (x) => ends - rise(x),
+    yAt: (x) => ends - rise(Math.max(0, Math.min(width, x))),
   };
 }
 
@@ -164,15 +166,61 @@ export function tieShape(width: number, octave: number, scale: number, under: Ar
  */
 export const TUPLET = { overhang: 0.2, hook: 0.7, gapLeft: 0.88, gapRight: 1.08, size: 1.75, baseline: 0.6, toTempo: 1.12 };
 
+/**
+ * Marks above a note, by LilyPond's names, as outlines of our own (text would
+ * count for a whole line's height in getBBox()): filled, or stroked `stroke`
+ * thick. `depth` and `height` are what they reach below and above y = 0,
+ * `half` half their width, `pad` the room below them. `slur`: whether a slur
+ * goes over them, always or, `around`, where they fit under it.
+ */
+export const MARKS: { [name: string]: { d: string; stroke: number; half: number; depth: number; height: number;
+                                        pad: number; slur: 'over' | 'around' | 'under' } } = {
+  tenuto: { d: 'M -0.52,0 H 0.52', stroke: 0.16, half: 0.6, depth: 0.08, height: 0.08, pad: 0.2, slur: 'over' },
+  staccatissimo: { d: 'M -0.204,-0.85 C -0.204,-1.05 0.204,-1.05 0.204,-0.85 L 0.05,0 Q 0,0.1 -0.05,0 Z', stroke: 0,
+                   half: 0.2, depth: 0.052, height: 1, pad: 0.2, slur: 'over' },
+  accent: { d: 'M -0.69,-0.36 L 0.69,0 L -0.69,0.36', stroke: 0.12, half: 0.75, depth: 0.42, height: 0.42, pad: 0.2, slur: 'around' },
+  trill: { d: 'M -0.42,-2.05 L -0.82,-0.55 C -0.92,-0.1 -0.6,-0.02 -0.22,-0.35 M -1.18,-1.4 H -0.05 '
+             + 'M 0.02,-1.25 Q 0.2,-1.45 0.32,-1.3 L 0,-0.07 M 0.22,-0.85 C 0.42,-1.35 0.78,-1.55 1,-1.25', stroke: 0.22,
+           half: 1.2, depth: 0.044, height: 2.16, pad: 0.2, slur: 'under' },
+  fermata: { d: 'M -1.328,0.07 C -1.328,-1.96 1.328,-1.96 1.328,0.07 H 1.25 C 1.1,-1.58 -1.1,-1.58 -1.25,0.07 Z '
+               + 'M -0.2,-0.13 a 0.2,0.2 0 1 0 0.4,0 a 0.2,0.2 0 1 0 -0.4,0 Z', stroke: 0,
+             half: 1.33, depth: 0.076, height: 1.452, pad: 0.4, slur: 'around' },
+};
+
+/** Between the top of a mark and the baseline of a tempo mark over it. */
+export const MARK_TO_TEMPO = 0.46;
+
+/** Where marks stacked up from `base` have their y = 0, and the top of the pile. */
+export function stackMarks(names: string[], base: number): { ys: number[]; top: number } {
+  let top = base;
+  const ys = names.map((name) => {
+    const { depth, height, pad } = MARKS[name];
+    const y = top - pad - depth;
+    top = y - height;
+    return y;
+  });
+  return { ys, top };
+}
+
+/** What marks on a digit with `octave` dots above it stack up from. */
+export function marksBase(octave: number): number {
+  return octave > 0 ? dotsTop(octave) : -1.06;
+}
+
+/** The top of what a digit has above it: its octave dots and `marks`. */
+export function headTop(octave: number, marks: string[]): number {
+  return marks.length ? stackMarks(marks, marksBase(octave)).top : dotsTop(octave);
+}
+
 /** The top of the octave dots above a digit; 0, the digit's middle, when there are none. */
 export function dotsTop(octave: number): number {
   const { y, diameter } = octaveDots(Math.max(0, octave));
   return Math.min(0, ...y.map((dot) => dot - diameter / 2));
 }
 
-/** How high a tuplet's bracket is over notes with at most `octave` dots above them. */
-export function tupletY(octave: number): number {
-  return Math.min(-2.19, dotsTop(octave) - 1.13);
+/** How high a tuplet's bracket is over notes that reach up to `top` (see headTop()). */
+export function tupletY(top: number): number {
+  return Math.min(-2.19, top - 1.13);
 }
 
 /** Hairpin: how far either line is from the middle where it is open, and their thickness. */

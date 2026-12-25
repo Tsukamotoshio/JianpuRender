@@ -18,7 +18,9 @@
  */
 
 import * as test from 'tape';
-import { accidental, dotsTop, octaveDots, splitKey, tieShape, tupletY, underlineY } from '../src/engraving';
+import {
+  accidental, dotsTop, headTop, marksBase, octaveDots, splitKey, stackMarks, tieShape, tupletY, underlineY,
+} from '../src/engraving';
 
 const near = (a: number, b: number) => Math.abs(a - b) < 0.02;
 
@@ -64,7 +66,18 @@ test('engraving: a slur is raised over what is in its way, as in the PDF', (t) =
 });
 
 test('engraving: a tuplet bracket clears the octave dots, at the heights of the PDF', (t) => {
-  for (const [octave, y] of [[-1, -2.19], [0, -2.19], [1, -2.79], [2, -3.48]]) t.ok(near(tupletY(octave), y), `${octave} octaves`);
+  for (const [octave, y] of [[-1, -2.19], [0, -2.19], [1, -2.79], [2, -3.48]]) t.ok(near(tupletY(headTop(octave, [])), y), `${octave} octaves`);
+  t.end();
+});
+
+test('engraving: marks stack up from the digit or its octave dots, as in the PDF', (t) => {
+  const ys = (octave: number, ...names: string[]) => stackMarks(names, marksBase(octave)).ys;
+  t.ok(near(ys(0, 'accent')[0], -1.68) && near(ys(0, 'fermata')[0], -1.536) && near(ys(0, 'trill')[0], -1.304));
+  t.ok(near(ys(1, 'accent')[0] - ys(0, 'accent')[0], dotsTop(1) + 1.06), 'above the dot');
+  t.ok(near(ys(-1, 'accent')[0], ys(0, 'accent')[0]), 'dots below do not lift them');
+  const [tenuto, wedge] = ys(0, 'tenuto', 'staccatissimo');
+  t.ok(near(tenuto, -1.34) && near(wedge, -1.672), 'one above the other');
+  t.ok(near(tupletY(headTop(0, ['staccatissimo'])), -1.312 - 1 - 1.13), 'a tuplet bracket clears them');
   t.end();
 });
 

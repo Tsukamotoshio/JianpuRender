@@ -51,6 +51,8 @@ export interface NoteInfo {
   hairpinStart?: string;
   /** True when a `\!` on this note ends a hairpin begun on an earlier one. */
   hairpinEnd?: boolean;
+  /** Fork: the marks above it, by LilyPond's names (see MARKS), from the digit upwards. Drawn while wrapping only. */
+  articulations?: string[];
   /**
    * How the note is written: its digit (1-7). When present, `octaveDot` and
    * `accidental` are read alongside it and nothing is derived from `pitch`.
