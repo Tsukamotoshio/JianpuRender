@@ -1813,7 +1813,7 @@ export class JianpuSVGRender {
     const tempo = this.drawsTempo();
     this.tempoRight = 0;
     if (tempo) {
-      this.tempoRight = TIME.x * ss + this.drawTempo(g, TIME.x * ss, 0).width;
+      this.tempoRight = TIME.x * ss + this.drawTempo(g, TIME.x * ss).width;
     }
 
     this.keyWidth = this.drawKey(g, tempo ? KEY.yOverTempo : KEY.y).width;
@@ -1838,12 +1838,12 @@ export class JianpuSVGRender {
     return { g, width };
   }
 
-  /** Fork: the current tempo's metronome mark from `x` on, where it stands over a time signature; it takes over at `start`, in quarters. */
-  private drawTempo(container: SVGGElement, x: number, start: number): { el: SVGGElement; width: number } {
+  /** Fork: the current tempo's metronome mark from `x` on, where it stands over a time signature. */
+  private drawTempo(container: SVGGElement, x: number): { el: SVGGElement; width: number } {
     const ss = this.staffSpace;
     const color = this.config.noteColor;
     const el = createSVGGroupChild(container);
-    el.setAttribute('data-tempo', `${start}`);
+    el.setAttribute('data-tempo', '');
     const note = document.createElementNS(SVGNS, 'path');
     const [cx, cy, sx, top] = [x + TEMPO.headX * ss, TEMPO.headY * ss, x + TEMPO.stemX * ss, TEMPO.stemTop * ss];
     note.setAttribute('d', `M ${cx + 0.52 * ss},${cy - 0.2 * ss} A ${0.58 * ss} ${0.38 * ss} -25 1 0 ${cx - 0.52 * ss},${cy + 0.2 * ss} `
@@ -2378,6 +2378,7 @@ export class JianpuSVGRender {
        if (this.measure && this.newMeterAt(block)) {
            const { g, width } = this.drawMeter(blockGroup, this.newMeterAt(block)!, 0);
            g.setAttribute('transform', `translate(${x - this.meterToNote(block) - width}, 0)`);
+           g.setAttribute('data-change', `${block.start}`);
        }
        const keyChanged = this.updateCurrentKey(block.start);
        const timeChanged = this.updateCurrentTimeSignature(block.start);
@@ -2387,10 +2388,12 @@ export class JianpuSVGRender {
             if (keyChanged && block.start > 1e-6) {
               this.measure.key = { ...this.drawKey(this.measure.g, KEY.y), caption: this.keyCaption() };
               this.measure.key.el.setAttribute('display', 'none');   // takes no room until placeKeys()
+              this.measure.key.el.setAttribute('data-change', `${block.start}`);   // where it takes over, for the editor
             }
             if (tempoChanged && block.start > 1e-6) {
-              this.measure.tempo = this.drawTempo(this.measure.g, 0, block.start);
+              this.measure.tempo = this.drawTempo(this.measure.g, 0);
               this.measure.tempo.el.setAttribute('display', 'none');   // nor this, until placeTempos()
+              this.measure.tempo.el.setAttribute('data-change', `${block.start}`);
             }
        } else if ((keyChanged || timeChanged || tempoChanged) && block.start > 1e-6) {
             // Draw the new signature(s) in the signaturesG (scrollable part)
