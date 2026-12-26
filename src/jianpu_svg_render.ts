@@ -20,7 +20,7 @@ import {
 } from './paper';
 import {
   FINAL_BAR_WIDTH, ACCIDENTAL_Y, AUGMENTATION_DOT, BAR_HALF, BAR_WIDTH, DASH, DIGIT_BASELINE, DIGIT_WIDTH, DYNAMIC, DYNAMIC_PADDING,
-  HAIRPIN_BAR_PADDING, HAIRPIN_HALF, HAIRPIN_MARK_GAP, HAIRPIN_STROKE, HAIRPIN_TO_BAR, KEY, MARKS, MARK_TO_TEMPO, SLUR_OUTER, SLUR_TO_TEMPO, TEMPO, THIN_LINE,
+  HAIRPIN_BAR_PADDING, HAIRPIN_HALF, HAIRPIN_MARK_GAP, HAIRPIN_STROKE, HAIRPIN_TO_BAR, KEY, MARKS, MARK_TO_TEMPO, SLUR_OUTER, SLUR_TO_TEMPO, TEMPO, TEMPO_OVER_DIGITS, THIN_LINE,
   TIE_STROKE, TIE_X, TIME, TUPLET, UNDERLINE_WIDTH, accidental, headTop, marksBase, octaveDots, splitKey, stackMarks, tieShape,
   tupletY, underlineY,
 } from './engraving';
@@ -206,6 +206,8 @@ interface MeasureFrame {
   newMeter: boolean;
   /** The caption of a key that takes over here (see placeKeys()), and its width. */
   key?: { el: SVGGElement; width: number; caption: string };
+  /** The metronome mark of a tempo that takes over here, and its width. */
+  tempo?: { el: SVGGElement; width: number };
   /** Its lyrics, placed once every line is settled (see placeLyrics()). */
   syllables: DrawnSyllable[];
   /** What is drawn below its digits, for the lyrics to clear: moves with the block that starts at `at`. */
@@ -1197,6 +1199,7 @@ export class JianpuSVGRender {
     this.drawBarNumber(k, incoming);
     this.drawRepeats(k);
     this.drawTuplets(k);
+    this.placeTempos(k);
     this.placeKeys(k);
     if (this.tempoY < TEMPO.y * ss) this.placeFirstSignatures(TEMPO.y * ss - this.tempoY);
   }
@@ -1205,6 +1208,24 @@ export class JianpuSVGRender {
   private keepAbove(k: number, left: number, right: number, y: number): void {
     if (k === 0 && left < this.staffStartX(0) + this.tempoRight) this.tempoY = Math.min(this.tempoY, y);
     this.overhead.push({ left, right, y });
+  }
+
+  /** Fork: the tempos that take over on line `k`, over the new time signature or else the first note, clear of what is there. */
+  private placeTempos(k: number): void {
+    const ss = this.staffSpace;
+    for (const m of this.lines[k].measures.filter((measure) => measure.tempo)) {
+      const { el, width } = m.tempo!;
+      el.removeAttribute('display');
+      const xOf = (b: MeasureFrame['blocks'][0]) => m.offset + b.x + this.lines[k].shift!(m, b.x);
+      const left = xOf(m.blocks[0]) - (m.newMeter ? m.clear : 0);
+      const right = left + width;
+      const dots = Math.max(0, ...m.blocks.filter((b) => xOf(b) < right).map((b) => b.octave));
+      const y = Math.min(m.newMeter ? TEMPO.y : 0, TEMPO_OVER_DIGITS[Math.min(dots, 2)],
+                         ...this.overhead.filter((o) => o.left < right && o.right > left).map((o) => o.y / ss)) * ss;
+      el.setAttribute('transform', `translate(${left - m.offset}, ${y - TEMPO.y * ss})`);
+      this.overhead.push({ left, right, y: y + (KEY.yOverTempo - TEMPO.y) * ss });
+      if (k === 0) this.roomAbove(-y + (TEMPO.y - TEMPO.stemTop) * ss);
+    }
   }
 
   /**
@@ -1784,9 +1805,6 @@ export class JianpuSVGRender {
    */
   private drawFirstSignatures(line: SVGGElement): void {
     const ss = this.staffSpace;
-    const color = this.config.noteColor;
-    const text = (g: SVGGElement, content: string, x: number, y: number, size: number, weight: string, family: string) =>
-      drawSVGText(g, content, x, y, `${size}px`, weight, 'start', 'alphabetic', color, 1, family);
     const g = createSVGGroupChild(line);
     g.setAttribute('data-first-signatures', '');
 
@@ -1795,19 +1813,7 @@ export class JianpuSVGRender {
     const tempo = this.drawsTempo();
     this.tempoRight = 0;
     if (tempo) {
-      const mark = createSVGGroupChild(g);
-      mark.setAttribute('data-tempo', '');
-      const x = TIME.x * ss;
-      const note = document.createElementNS(SVGNS, 'path');
-      const [cx, cy, sx, top] = [x + TEMPO.headX * ss, TEMPO.headY * ss, x + TEMPO.stemX * ss, TEMPO.stemTop * ss];
-      note.setAttribute('d', `M ${cx + 0.52 * ss},${cy - 0.2 * ss} A ${0.58 * ss} ${0.38 * ss} -25 1 0 ${cx - 0.52 * ss},${cy + 0.2 * ss} `
-        + `A ${0.58 * ss} ${0.38 * ss} -25 1 0 ${cx + 0.52 * ss},${cy - 0.2 * ss} Z `
-        + `M ${sx},${cy - 0.15 * ss} V ${top} H ${sx - 0.1 * ss} V ${cy - 0.15 * ss} Z`);
-      note.setAttribute('fill', color);
-      mark.appendChild(note);
-      const words = `= ${this.currentTempoQpm}`;
-      const el = text(mark, words, x + TEMPO.text * ss, TEMPO.y * ss, TEMPO.size * ss, 'normal', this.config.textFontFamily);
-      this.tempoRight = x + TEMPO.text * ss + measureSVGTextWidth(el, words, `${TEMPO.size * ss}px`);
+      this.tempoRight = TIME.x * ss + this.drawTempo(g, TIME.x * ss, 0).width;
     }
 
     this.keyWidth = this.drawKey(g, tempo ? KEY.yOverTempo : KEY.y).width;
@@ -1830,6 +1836,25 @@ export class JianpuSVGRender {
     const width = Math.max(...rows.map((r) => r.width));
     for (const r of rows) r.el.setAttribute('x', `${left + (width - r.width) / 2}`);
     return { g, width };
+  }
+
+  /** Fork: the current tempo's metronome mark from `x` on, where it stands over a time signature; it takes over at `start`, in quarters. */
+  private drawTempo(container: SVGGElement, x: number, start: number): { el: SVGGElement; width: number } {
+    const ss = this.staffSpace;
+    const color = this.config.noteColor;
+    const el = createSVGGroupChild(container);
+    el.setAttribute('data-tempo', `${start}`);
+    const note = document.createElementNS(SVGNS, 'path');
+    const [cx, cy, sx, top] = [x + TEMPO.headX * ss, TEMPO.headY * ss, x + TEMPO.stemX * ss, TEMPO.stemTop * ss];
+    note.setAttribute('d', `M ${cx + 0.52 * ss},${cy - 0.2 * ss} A ${0.58 * ss} ${0.38 * ss} -25 1 0 ${cx - 0.52 * ss},${cy + 0.2 * ss} `
+      + `A ${0.58 * ss} ${0.38 * ss} -25 1 0 ${cx + 0.52 * ss},${cy - 0.2 * ss} Z `
+      + `M ${sx},${cy - 0.15 * ss} V ${top} H ${sx - 0.1 * ss} V ${cy - 0.15 * ss} Z`);
+    note.setAttribute('fill', color);
+    el.appendChild(note);
+    const words = `= ${this.currentTempoQpm}`;
+    const text = drawSVGText(el, words, x + TEMPO.text * ss, TEMPO.y * ss, `${TEMPO.size * ss}px`, 'normal', 'start', 'alphabetic',
+                             color, 1, this.config.textFontFamily);
+    return { el, width: TEMPO.text * ss + measureSVGTextWidth(text, words, `${TEMPO.size * ss}px`) };
   }
 
   /** Fork: the current key's caption from x = 0 on, its foot `y` staff spaces from the digits' middle. */
@@ -2362,6 +2387,10 @@ export class JianpuSVGRender {
             if (keyChanged && block.start > 1e-6) {
               this.measure.key = { ...this.drawKey(this.measure.g, KEY.y), caption: this.keyCaption() };
               this.measure.key.el.setAttribute('display', 'none');   // takes no room until placeKeys()
+            }
+            if (tempoChanged && block.start > 1e-6) {
+              this.measure.tempo = this.drawTempo(this.measure.g, 0, block.start);
+              this.measure.tempo.el.setAttribute('display', 'none');   // nor this, until placeTempos()
             }
        } else if ((keyChanged || timeChanged || tempoChanged) && block.start > 1e-6) {
             // Draw the new signature(s) in the signaturesG (scrollable part)
@@ -3374,7 +3403,7 @@ private drawRest(block: JianpuBlock, x: number, blockGroup: SVGGElement): number
   /** Updates the current tempo if changed at the given time */
   private updateCurrentTempo(timeQ: number): boolean {
       const newTempo = this.jianpuModel.measuresInfo.tempoAtQ(timeQ, true); // Check for exact change
-      if (newTempo !== -1 && newTempo !== this.currentTempoQpm) {
+      if (newTempo !== -1) {   // fork: one that is written is printed, also when it is the playback default
           this.currentTempoQpm = newTempo;
           return true;
       }

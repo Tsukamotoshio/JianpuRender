@@ -245,6 +245,8 @@ export const HAIRPIN_TO_BAR = 0.815;
  */
 export const TIME = { x: 1, size: 4, after: 2, toAccidental: 1.3, toRepeat: 1, repeatToNote: 1.3, repeatToAccidental: 0.6 };
 export const TEMPO = { size: 2.2, y: -2.48, text: 1.77, headX: 0.58, headY: -2.96, stemX: 1.1, stemTop: -5.62 };
+/** A tempo inside the score, over digits rather than a time signature: its baseline, by the octave dots over them. */
+export const TEMPO_OVER_DIGITS = [-1.59, -2.15, -3.15];
 /** `below` and `above` are what a sign after the key's letter adds, by accidental(): it hangs lower, and is taller. */
 export const KEY = { size: 2.773, y: -2.52, yOverTempo: -6.11, cap: 2, signGap: [0, 0.59, 0.74], signScale: 2,
                      below: [0, 1.9, 0.73], above: [0, 1.87, 1.06] };
