@@ -16,7 +16,7 @@
  */
 
 import {
-  COMPOSER_Y, PAGE_GAP, PAGE_HEIGHT, PAGE_MARGIN, PAGE_NUMBER_Y, STAFF_PITCH, SystemBox, TITLE_Y, firstStaffY, paginate,
+  COMPOSER_ALONE_Y, COMPOSER_Y, PAGE_GAP, PAGE_HEIGHT, PAGE_MARGIN, PAGE_NUMBER_Y, STAFF_PITCH, SystemBox, TITLE_Y, firstStaffY, paginate,
 } from './paper';
 import {
   FINAL_BAR_WIDTH, ACCIDENTAL_Y, AUGMENTATION_DOT, BAR_HALF, BAR_WIDTH, DASH, DIGIT_BASELINE, DIGIT_WIDTH, DYNAMIC, DYNAMIC_PADDING,
@@ -626,14 +626,8 @@ export class JianpuSVGRender {
    * LilyPond's text `baseline-skip` of 3 staff spaces. Both in the regular
    * upright face although the markup asks for `\bold` and `\italic`: it also
    * names a font (`font-name`), and in LilyPond that overrides weight and
-   * shape, so the PDF shows them plain. Without a title the pipeline prints
-   * no title block at all, so a composer alone is not drawn either.
-   *
-   * One knowing departure: a title (or composer) wider than the line is made
-   * smaller until it fits. LilyPond neither wraps nor shrinks it -- a long
-   * one runs past the page's margins and off its edge -- which is a fault of
-   * the PDF, not a look to copy; here it would also make the score scroll
-   * sideways.
+   * shape, so the PDF shows them plain. One wider than the line is made
+   * smaller until it fits, on the same baseline.
    */
   private drawHeader(): void {
     this.headerHeight = 0;
@@ -643,7 +637,7 @@ export class JianpuSVGRender {
       this.drawPaperHeader();
       return;
     }
-    if (!header || !header.title) return;
+    if (!header || !(header.title || header.composer)) return;
     const visible = this.wraps() ? this.config.lineWidth
       : (this.parentElement.clientWidth || this.div.clientWidth || 600);
     const pad = this.config.noteHeight * 0.4;
@@ -652,18 +646,19 @@ export class JianpuSVGRender {
     const staffSpace = this.numberFontSize * 5 / 11;   // LilyPond's: 11 pt text on a 20 pt staff
     let y = pad;
     const room = visible - 2 * this.leftMargin;
-    // Too wide for the line: smaller until it fits, on the same baseline.
     const fit = (el: SVGTextElement, size: number) => {
       const w = measureSVGTextWidth(el, el.textContent ?? '', `${size}px`);
       if (w > room && room > 0) el.setAttribute('font-size', `${size * room / w}px`);
     };
-    y += titleSize;
-    const title = drawSVGText(this.headerG, header.title, visible / 2, y, `${titleSize}px`,
-      'normal', 'middle', 'alphabetic', this.config.noteColor, 1, this.config.fontFamily);
-    title.setAttribute('data-header', 'title');
-    fit(title, titleSize);
+    if (header.title) {
+      y += titleSize;
+      const title = drawSVGText(this.headerG, header.title, visible / 2, y, `${titleSize}px`,
+        'normal', 'middle', 'alphabetic', this.config.noteColor, 1, this.config.fontFamily);
+      title.setAttribute('data-header', 'title');
+      fit(title, titleSize);
+    }
     if (header.composer) {
-      y += 3 * staffSpace;   // baseline to baseline
+      y += header.title ? 3 * staffSpace : composerSize;   // baseline to baseline
       const composer = drawSVGText(this.headerG, header.composer, visible - this.leftMargin, y,
         `${composerSize}px`, 'normal', 'end', 'alphabetic', this.config.noteColor, 1, this.config.fontFamily);
       composer.setAttribute('data-header', 'composer');
@@ -690,10 +685,10 @@ export class JianpuSVGRender {
       if (w > room) el.setAttribute('font-size', `${size * room / w}px`);
     };
     const title = header?.title;
-    const composer = title ? header?.composer : undefined;   // see drawHeader()
+    const composer = header?.composer;
     const right = PAGE_MARGIN + this.config.staffLength;
     if (title) text('title', title, (PAGE_MARGIN + right) / 2, TITLE_Y, this.numberFontSize * Math.pow(2, 3 / 6), 'middle');
-    if (composer) text('composer', composer, right, COMPOSER_Y, this.numberFontSize * Math.pow(2, 1 / 6), 'end');
+    if (composer) text('composer', composer, right, title ? COMPOSER_Y : COMPOSER_ALONE_Y, this.numberFontSize * Math.pow(2, 1 / 6), 'end');
     this.headerHeight = firstStaffY(!!title, !!composer, this.drawsTempo(),
                                     KEY.above[this.firstKeySign]) * ss - this.musicTop();
   }

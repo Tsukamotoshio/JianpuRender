@@ -25,9 +25,10 @@ export const PAGE_HEIGHT = 297 * MM;
 export const PAGE_MARGIN = 10 * MM;
 /** Between two pages on screen. */
 export const PAGE_GAP = 3;
-/** Baselines of the title and the composer. */
+/** Baselines of the title and the composer, and of a composer without a title. */
 export const TITLE_Y = 6.2;
 export const COMPOSER_Y = 9.24;
+export const COMPOSER_ALONE_Y = 5.7;
 /** Baseline of the page number, from the second page on. */
 export const PAGE_NUMBER_Y = 4.39;
 export const STAFF_PITCH = 9;
@@ -39,7 +40,7 @@ const SQUEEZE = 3.2;
 
 /** Centre of the first staff on the first page: lower for each line of text that stands above it, `mark` more for a tall one. */
 export function firstStaffY(title: boolean, composer: boolean, tempo: boolean, mark = 0): number {
-  return (composer ? 18.4 : title ? 15.2 : 8.8) + (tempo ? 3.6 : 0) + mark;
+  return (composer ? (title ? 18.4 : 14.7) : title ? 15.2 : 8.8) + (tempo ? 3.6 : 0) + mark;
 }
 
 /**

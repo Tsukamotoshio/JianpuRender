@@ -60,3 +60,9 @@ test('paper: a system taller than a page gets one of its own; nothing to place g
   t.deepEqual(paginate([], 10), []);
   t.end();
 });
+
+test('paper: the music starts lower for each line of the title block', (t) => {
+  const y = [[false, false], [false, true], [true, false], [true, true]].map(([title, composer]) => firstStaffY(title, composer, false));
+  t.deepEqual(y, [8.8, 14.7, 15.2, 18.4]);
+  t.end();
+});
